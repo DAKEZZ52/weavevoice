@@ -1,4 +1,5 @@
 <script setup>
+import Slider from '../components/Slider.vue';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import Train from './Train.vue';
 import Settings from './Settings.vue';
@@ -24,6 +25,50 @@ const history = ref([]);
 const error = ref('');
 const log = ref([]);
 const showLog = ref(false);
+
+// ---- 菜单栏 ----
+const openMenu = ref('');
+const MENUS = [
+  { id: 'file', label: '文件', items: [
+    { label: '导入参考音频…', act: 'importRef' },
+    { label: '打开输出目录', act: 'output' },
+    { sep: true },
+    { label: '退出', act: 'quit' }
+  ] },
+  { id: 'view', label: '视图', items: [
+    { label: '显示 / 隐藏日志', act: 'log' },
+    { label: '切换浅色 / 深色', act: 'theme' }
+  ] },
+  { id: 'help', label: '帮助', items: [
+    { label: '使用指南', act: 'guide' },
+    { label: '检查更新', act: 'update' },
+    { sep: true },
+    { label: '关于 织声', act: 'about' }
+  ] }
+];
+const aboutOpen = ref(false);
+const appVersion = ref('1.0.0');
+function toggleMenu(id) { openMenu.value = openMenu.value === id ? '' : id; }
+function closeMenu() { openMenu.value = ''; }
+function runMenu(it) {
+  openMenu.value = '';
+  switch (it.act) {
+    case 'importRef': importRef(); break;
+    case 'output': openOutput(); break;
+    case 'log': showLog.value = !showLog.value; break;
+    case 'theme': {
+      const cur = document.documentElement.dataset.theme === 'graphite' ? 'light' : 'graphite';
+      document.documentElement.dataset.theme = cur;
+      window.dispatchEvent(new CustomEvent('vs-theme', { detail: cur }));
+      try { localStorage.setItem('vs-theme-3', cur); } catch (_) {}
+      break;
+    }
+    case 'guide': showGuide.value = true; break;
+    case 'about': aboutOpen.value = true; break;
+    case 'update': checkUpdate(); break;
+    case 'quit': window.close(); break;
+  }
+}
 
 // ---- 批量 ----
 const hashMode = (String(location.hash || '').match(/mode=(\w+)/) || [])[1];
@@ -300,6 +345,7 @@ async function saveSelAsRef() {
 }
 
 onMounted(async () => {
+  document.addEventListener('click', closeMenu);
   window.addEventListener('vs-theme', () => { try { draw(); } catch (_) {} });
   window.addEventListener('vs-open-cover', (e) => {
     const d = e && e.detail ? e.detail : {};
@@ -309,9 +355,9 @@ onMounted(async () => {
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F1') { e.preventDefault(); showGuide.value = !showGuide.value; }
   });
+  window.api.state().then((s) => { if (s && s.version) appVersion.value = s.version; }).catch(() => {});
   window.api.on('phase', (p) => {
-    if (p.phase === 'ready') {
-      const first = !ready.value;
+    if (p.phase === 'ready') {      const first = !ready.value;
       ready.value = true;
       error.value = '';
       // 服务刚就绪：把选中/首个音色应用到后端
@@ -362,7 +408,7 @@ onMounted(async () => {
   if (props.phase === 'ready') ready.value = true;
 });
 
-onUnmounted(() => clearInterval(timer));
+onUnmounted(() => { clearInterval(timer); document.removeEventListener('click', closeMenu); });
 
 async function pickVoice(pair) {
   currentVoice.value = pair;
@@ -570,33 +616,38 @@ function replay(item) {
 
 <template>
   <div class="studio">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="logo">
-          <svg width="26" height="26" viewBox="0 0 34 34" fill="none">
-            <rect x="6" y="12" width="3.4" height="10" rx="1.7" fill="currentColor" opacity=".55"/>
-            <rect x="12.2" y="8" width="3.4" height="18" rx="1.7" fill="currentColor" opacity=".8"/>
-            <rect x="18.4" y="5" width="3.4" height="24" rx="1.7" fill="currentColor"/>
-            <rect x="24.6" y="9.5" width="3.4" height="15" rx="1.7" fill="currentColor" opacity=".7"/>
-          </svg>
-        </div>
-        <div class="brand-text">
-          <div class="brand-name">织声</div>
-          <div class="brand-sub">WeaveVoice</div>
+    <div class="menubar">
+      <div class="menu-root" v-for="m in MENUS" :key="m.id">
+        <button class="menu-title" :class="{ open: openMenu === m.id }" @click.stop="toggleMenu(m.id)">{{ m.label }}</button>
+        <div class="menu-pop" v-if="openMenu === m.id">
+          <template v-for="(it, i) in m.items" :key="i">
+            <div v-if="it.sep" class="sep"></div>
+            <button v-else @click.stop="runMenu(it)">{{ it.label }}</button>
+          </template>
         </div>
       </div>
+      <div class="menubar-right">织声 WeaveVoice</div>
+    </div>
 
-      <nav class="nav">
-        <button
-          v-for="m in MODES" :key="m.id"
-          class="nav-item" :class="{ on: mode === m.id }"
-          @click="mode = m.id"
-        >
-          <span class="nav-icon" v-html="m.icon"></span>
-          <span class="nav-label">{{ m.label }}</span>
-          <span class="nav-badge" v-if="m.id === 'single' && running">●</span>
-        </button>
-      </nav>
+    <div class="toolbar">
+      <button
+        v-for="m in MODES" :key="m.id"
+        class="tool" :class="{ on: mode === m.id }"
+        @click="mode = m.id"
+      >{{ m.label }}</button>
+      <div class="sep"></div>
+      <button class="ghost mini" @click="openOutput">输出目录</button>
+      <button class="ghost mini" @click="checkUpdate">{{ updateLabel }}</button>
+      <span class="spacer"></span>
+      <span class="info">
+        <span v-if="currentVoice">{{ currentVoice.name }} · {{ currentVoice.role === 'sing' ? '唱歌' : '朗读' }}</span>
+        <span v-if="mode === 'single' && running"> · 合成中 {{ elapsed }}s</span>
+        <span v-if="mode === 'batch'"> · {{ queue.length }} 句</span>
+      </span>
+    </div>
+
+    <div class="workspace">
+      <aside class="rail" :class="{ collapsed: !sideInfo }">
 
       <div class="side-group" v-if="sideInfo">
         <div class="side-head">音色</div>
@@ -637,32 +688,10 @@ function replay(item) {
         </div>
       </div>
 
-      <div class="side-foot">
-        <div class="status" :class="{ ok: ready }">
-          <span class="dot"></span>{{ ready ? '服务就绪' : '启动中…' }}
-        </div>
-        <div class="foot-row">
-          <button class="ghost mini" @click="openOutput">输出目录</button>
-          <button class="ghost mini" @click="checkUpdate">{{ updateLabel }}</button>
-        </div>
-      </div>
       <pre v-if="showLog" class="log mono">{{ log.join('\n') }}</pre>
     </aside>
 
     <main class="main">
-      <header class="page-head">
-        <div class="page-title">
-          <h1>{{ pageTitle }}</h1>
-          <p>{{ pageSubtitle }}</p>
-        </div>
-        <div class="page-meta">
-          <span class="pill" v-if="currentVoice">
-            {{ currentVoice.name }} · {{ currentVoice.role === 'sing' ? '唱歌' : '朗读' }}
-          </span>
-          <span class="pill" v-if="mode === 'single' && running">合成中 {{ elapsed }}s</span>
-        </div>
-      </header>
-
       <div class="page-body" ref="bodyEl">
         <Train v-if="mode === 'train'" @refresh="reloadVoices" />
         <Book v-else-if="mode === 'book'" :ready="ready" />
@@ -740,20 +769,27 @@ function replay(item) {
               </div>
             </section>
 
-            <section v-if="mode === 'single' && result" class="card">
+            <section v-if="mode === 'single'" class="card">
               <div class="editor-head">
                 <span>合成结果</span>
-                <span class="muted mono">{{ result.elapsed }}s · {{ (result.bytes / 1024).toFixed(0) }} KB</span>
+                <span class="muted mono" v-if="result">{{ result.elapsed }}s · {{ (result.bytes / 1024).toFixed(0) }} KB</span>
+                <span class="muted" v-else>等待生成</span>
               </div>
-              <audio :src="result.url" controls autoplay></audio>
-              <div class="path-row">
-                <span class="mono path">{{ result.path }}</span>
-                <button class="mini" @click="copyPath">复制路径</button>
-                <button class="mini" @click="openOutput">打开目录</button>
+              <template v-if="result">
+                <audio :src="result.url" controls autoplay></audio>
+                <div class="path-row">
+                  <span class="mono path">{{ result.path }}</span>
+                  <button class="mini" @click="copyPath">复制路径</button>
+                  <button class="mini" @click="openOutput">打开目录</button>
+                </div>
+              </template>
+              <div v-else class="empty">
+                <b>还没有生成结果</b>
+                输入要合成的文字，按 Ctrl + Enter 开始；音频会写入输出目录，并在这里试听。
               </div>
             </section>
 
-            <section v-if="mode === 'single' && history.length" class="card">
+            <section v-if="mode === 'single'" class="card">
               <div class="editor-head"><span>本次生成</span></div>
               <div class="hist-list">
                 <button v-for="h in history" :key="h.path" class="hist" @click="replay(h)">
@@ -761,6 +797,7 @@ function replay(item) {
                   <span class="hist-text">{{ h.text }}</span>
                   <span class="hist-voice">{{ h.voice }}</span>
                 </button>
+                <div v-if="!history.length" class="empty">本次启动还没有生成记录，生成的句子会按时间列在这里。</div>
               </div>
             </section>
 
@@ -773,7 +810,7 @@ function replay(item) {
 
               <div class="field">
                 <div class="field-label"><span>语速</span><b class="mono">{{ params.speed.toFixed(2) }}</b></div>
-                <input type="range" min="0.6" max="1.65" step="0.05" v-model.number="params.speed" />
+                <Slider v-model="params.speed" :min="0.6" :max="1.65" :step="0.05" />
               </div>
 
               <div class="field">
@@ -790,17 +827,17 @@ function replay(item) {
 
               <div class="field">
                 <div class="field-label"><span>top_k</span><b class="mono">{{ params.topK }}</b></div>
-                <input type="range" min="1" max="100" step="1" v-model.number="params.topK" />
+                <Slider v-model="params.topK" :min="1" :max="100" :step="1" />
               </div>
 
               <div class="field">
                 <div class="field-label"><span>top_p</span><b class="mono">{{ params.topP.toFixed(2) }}</b></div>
-                <input type="range" min="0" max="1" step="0.05" v-model.number="params.topP" />
+                <Slider v-model="params.topP" :min="0" :max="1" :step="0.05" />
               </div>
 
               <div class="field">
                 <div class="field-label"><span>temperature</span><b class="mono">{{ params.temperature.toFixed(2) }}</b></div>
-                <input type="range" min="0" max="1" step="0.05" v-model.number="params.temperature" />
+                <Slider v-model="params.temperature" :min="0" :max="1" :step="0.05" />
               </div>
 
               <div class="inspector-sep"></div>
@@ -833,318 +870,168 @@ function replay(item) {
               </div>
             </section>
 
+        <section class="card" style="margin-top:12px">
+          <div class="editor-head"><span>输出</span></div>
+          <div class="empty">
+            <b>文件写到哪里</b>
+            单句合成直接写入输出目录；批量合成和有声书会按批次建子文件夹，文件名带时间戳。
+          </div>
+          <div style="margin:0 12px 12px">
+            <button class="mini" @click="openOutput">打开输出目录</button>
+          </div>
+        </section>
           </aside>
         </div>
       </div>
     </main>
+    </div>
+
+    <div class="statusbar">
+      <span class="cell"><span class="dot" :class="{ on: ready }"></span>{{ ready ? '就绪' : '启动中…' }}</span>
+      <span class="cell">音色 {{ currentVoice ? currentVoice.name : '—' }}</span>
+      <span class="cell">参考 {{ currentRef ? currentRef.name : '未选' }}</span>
+      <span class="cell mono">v{{ appVersion }}</span>
+      <span class="cell grow"></span>
+    </div>
 
     <GuideOverlay :open="showGuide" @close="showGuide = false" />
+
+    <div v-if="aboutOpen" class="about-mask" @click.self="aboutOpen = false">
+      <div class="about">
+        <div class="about-title">织声 WeaveVoice</div>
+        <div class="about-sub">本地 AI 语音合成与音色微调</div>
+        <div class="about-row"><span>版本</span><b class="mono">{{ appVersion }}</b></div>
+        <div class="about-row"><span>作者</span><b>Koason</b></div>
+        <div class="about-row"><span>联系</span><b class="mono">QQ 983064062</b></div>
+        <div class="about-copy">Copyright © 2026 Koason · 保留所有权利</div>
+        <div class="about-actions">
+          <button class="primary" @click="aboutOpen = false">确定</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
 <style scoped>
-.studio {
-  display: flex;
-  height: 100%;
-  background: var(--bg);
-}
+/* 视图内专属样式；外壳、面板、控件走全局 styles.css */
 
-/* ---------- 侧栏 ---------- */
-.sidebar {
-  width: 274px;
-  flex: 0 0 274px;
-  display: flex;
-  flex-direction: column;
-  padding: 16px 12px 12px;
-  gap: 14px;
-  background: var(--rail);
-  border-right: 1px solid var(--line);
-  backdrop-filter: blur(24px) saturate(180%);
-}
-
-.brand { display: flex; align-items: center; gap: 10px; padding: 2px 6px 0; }
-.logo { color: var(--accent); display: flex; }
-.brand-name { font-size: 15px; font-weight: 650; letter-spacing: 0.02em; }
-.brand-sub { font-size: 10.5px; color: var(--muted-2); letter-spacing: 0.04em; }
-
-.nav { display: flex; flex-direction: column; gap: 1px; }
-.nav-item {
-  justify-content: flex-start;
-  gap: 10px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-2);
-  font-weight: 480;
-}
-.nav-item:hover:not(.on) { background: var(--panel-2); }
-.nav-item.on {
-  background: var(--accent);
-  color: var(--on-accent);
-  font-weight: 560;
-}
-.nav-icon { display: flex; width: 17px; height: 17px; opacity: 0.9; }
-.nav-icon svg { width: 17px; height: 17px; }
-.nav-label { flex: 1; text-align: left; }
-.nav-badge { font-size: 8px; color: var(--ok); }
-
-.side-group { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
-.side-group.grow { flex: 1; }
-.side-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 0 8px;
-  font-size: 11px;
-  font-weight: 590;
-  letter-spacing: 0.04em;
-  color: var(--muted-2);
-  text-transform: uppercase;
-}
-.head-actions { display: flex; gap: 2px; text-transform: none; letter-spacing: 0; }
-
-.side-list { display: flex; flex-direction: column; gap: 1px; }
-.side-list.scroll { overflow: auto; min-height: 0; padding-right: 2px; }
-
-.voice-row {
-  justify-content: flex-start;
-  gap: 8px;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  font-weight: 450;
-  color: var(--text-2);
-}
-.voice-row:hover:not(.on) { background: var(--panel-2); }
-.voice-row.on { background: var(--panel); box-shadow: var(--shadow-sm); color: var(--text); font-weight: 560; }
-.voice-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted-2); flex: 0 0 auto; }
-.voice-row.on .voice-dot { background: var(--ok); }
-.voice-name { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; }
-.voice-role {
-  font-size: 10px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--panel-2);
-  color: var(--muted);
-}
-.voice-role.sing { background: var(--accent-soft); color: var(--accent); }
-
-.ref-item { display: flex; align-items: center; gap: 2px; }
-.ref-row {
-  flex: 1;
-  justify-content: space-between;
-  gap: 8px;
-  height: 30px;
-  padding: 0 9px;
-  border-radius: var(--radius-xs);
-  background: transparent;
-  color: var(--text-2);
-  font-weight: 450;
-}
-.ref-row:hover:not(.on) { background: var(--panel-2); }
-.ref-row.on { background: var(--panel); box-shadow: var(--shadow-sm); color: var(--text); }
-.ref-name { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ref-state { font-size: 10px; color: var(--warn); }
-.ref-state.ok { color: var(--ok); }
-.ref-del {
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  background: transparent;
-  color: var(--muted-2);
-  opacity: 0;
-  font-size: 14px;
-}
-.ref-item:hover .ref-del { opacity: 1; }
-.ref-del:hover { color: var(--err); background: transparent; }
-
-.side-foot {
-  border-top: 1px solid var(--line-soft);
-  padding-top: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-.status {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 0 8px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
-.status.ok .dot { background: var(--ok); }
-.foot-row { display: flex; gap: 4px; }
-.foot-row button { flex: 1; justify-content: flex-start; }
-.log {
-  max-height: 120px;
-  overflow: auto;
-  margin: 0;
-  padding: 8px;
-  border-radius: var(--radius-xs);
-  background: var(--inset);
-  color: var(--muted);
-  font-size: 10.5px;
-  user-select: text;
-}
-
-/* ---------- 主区 ---------- */
-.main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-.page-head {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 22px 28px 14px;
-}
-.page-title h1 {
-  margin: 0;
-  font-size: 22px;
-  font-weight: 680;
-  letter-spacing: -0.01em;
-}
-.page-title p { margin: 3px 0 0; font-size: 12.5px; color: var(--muted); }
-.page-meta { display: flex; gap: 8px; align-items: center; }
-
-.page-body {
-  flex: 1;
-  min-height: 0;
-  overflow: auto;
-  padding: 0 28px 28px;
-}
-.page-body > * { max-width: 1120px; }
-
-.synth {
-  display: flex;
-  gap: 16px;
-  align-items: flex-start;
-}
+.synth { display: flex; gap: 12px; align-items: flex-start; }
 .synth-main { flex: 1; min-width: 0; }
-.synth-side {
-  width: 296px;
-  flex: 0 0 296px;
-  position: sticky;
-  top: 0;
-}
+.synth-side { width: 330px; flex: 0 0 330px; position: sticky; top: 0; }
 
-.editor .count { color: var(--muted-2); font-size: 11.5px; }
-.editor-actions { display: flex; align-items: center; gap: 4px; }
-.text {
-  width: 100%;
-  min-height: 148px;
-  border-radius: 10px;
-  font-size: 13.5px;
-  font-family: var(--font);
+.editor textarea {
+  margin: 10px 12px !important;
+  width: calc(100% - 24px);
+  min-height: 230px;
 }
-.wide, input.wide { width: 100%; }
+.editor .count { color: var(--muted-2); font-size: 12px; }
+.editor-actions { display: flex; align-items: center; gap: 4px; }
 
 .wave-cv {
   width: 100%;
-  height: 84px;
-  border-radius: 10px;
+  height: 150px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--line);
   background: var(--inset);
   cursor: crosshair;
   display: block;
+  margin-top: 10px;
 }
-.wave-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
-.preview-audio { width: 100%; height: 34px; margin-top: 8px; }
-audio { width: 100%; height: 34px; }
-
-.inspector {
-  background: var(--panel);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 16px 18px 18px;
-  box-shadow: var(--shadow-sm);
-}
-.inspector-head {
-  font-size: 12px;
-  font-weight: 620;
-  letter-spacing: 0.02em;
-  color: var(--muted);
-  margin-bottom: 14px;
-}
-.inspector-sep {
-  height: 1px;
-  background: var(--line-soft);
-  margin: 14px 0;
-}
-.field { display: flex; flex-direction: column; gap: 7px; margin-bottom: 14px; }
-.field:last-child { margin-bottom: 0; }
-.field-label {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12px;
-  color: var(--muted);
-}
-.field-label b {
-  color: var(--text);
-  font-weight: 560;
-  font-size: 12px;
-  padding: 1px 7px;
-  border-radius: 6px;
-  background: var(--panel-2);
-}
+.wave-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.preview-audio { width: 100%; height: 36px; margin-top: 10px; }
+audio { width: 100%; height: 36px; }
 
 .run-box {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  margin-top: 16px;
-  padding-top: 16px;
+  margin-top: 12px;
+  padding-top: 12px;
   border-top: 1px solid var(--line-soft);
 }
-.run-box button.wide { width: 100%; height: 38px; font-size: 13.5px; }
-.kbd-hint { text-align: center; font-size: 11px; color: var(--muted-2); }
+.run-box button.wide { width: 100%; height: 38px; }
+.kbd-hint { text-align: center; font-size: 12px; color: var(--muted-2); }
+.wide { width: 100%; }
 
-.path-row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+.path-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .path {
   flex: 1;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--muted-2);
 }
 
-.q-list { display: flex; flex-direction: column; gap: 1px; max-height: 40vh; overflow: auto; }
+.q-list { display: flex; flex-direction: column; max-height: 44vh; overflow: auto; }
 .q-row {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 7px 8px;
-  border-radius: var(--radius-xs);
-  font-size: 12.5px;
+  padding: 9px 12px;
+  font-size: 13px;
+  border-bottom: 1px solid var(--line-soft);
 }
-.q-row:nth-child(odd) { background: var(--panel-2); }
-.q-index { color: var(--muted-2); font-size: 11px; width: 20px; }
+.q-row:nth-child(even) { background: var(--panel-2); }
+.q-index { color: var(--muted-2); font-size: 12px; width: 26px; }
 .q-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.q-dur { color: var(--muted-2); font-size: 11px; }
-.q-state { font-size: 11px; color: var(--muted-2); }
+.q-dur { color: var(--muted-2); font-size: 12px; }
+.q-state { font-size: 12px; color: var(--muted-2); }
 .q-state.done { color: var(--ok); }
 .q-state.failed { color: var(--err); }
 .q-state.running { color: var(--accent); }
 
-.hist-list { display: flex; flex-direction: column; gap: 1px; }
+.hist-list { display: flex; flex-direction: column; }
 .hist {
   justify-content: flex-start;
-  gap: 10px;
-  height: 30px;
-  padding: 0 8px;
+  gap: 12px;
+  height: 34px;
+  padding: 0 12px;
   background: transparent;
-  border-radius: var(--radius-xs);
-  font-weight: 450;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  font-weight: 400;
+  font-size: 13px;
 }
 .hist:hover { background: var(--panel-2); }
-.hist-time { color: var(--muted-2); font-size: 11px; }
+.hist-time { color: var(--muted-2); font-size: 12px; }
 .hist-text { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hist-voice { color: var(--muted-2); font-size: 11px; }
+.hist-voice { color: var(--muted-2); font-size: 12px; }
 
 .ok { color: var(--ok); }
 .warn { color: var(--warn); }
+
+.about-mask {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.28);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 90;
+}
+.about {
+  width: 360px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 18px 20px 14px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.22);
+}
+.about-title { font-size: 16px; font-weight: 600; }
+.about-sub { font-size: 12.5px; color: var(--muted); margin-top: 2px; margin-bottom: 14px; }
+.about-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 13px;
+  color: var(--muted);
+}
+.about-row b { color: var(--text); font-weight: 600; }
+.about-copy { margin-top: 12px; font-size: 12px; color: var(--muted-2); }
+.about-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
+.about-actions button { min-width: 88px; }
 </style>

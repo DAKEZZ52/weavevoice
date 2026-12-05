@@ -5,6 +5,22 @@ const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { spawn } = require('child_process');
+const fsp = require('fs/promises');
+
+// 有界并发：避免几百个 wav 同时打开把句柄占满
+async function mapLimit(items, limit, fn) {
+  const out = new Array(items.length);
+  let cursor = 0;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (cursor < items.length) {
+      const i = cursor;
+      cursor += 1;
+      out[i] = await fn(items[i], i);
+    }
+  });
+  await Promise.all(runners);
+  return out;
+}
 const { ensureModels, hasAllModels } = require('./models');
 
 let autoUpdater = null;
@@ -42,10 +58,10 @@ function initLogFile() {
     try {
       const st = fs.statSync(logPath);
       if (st.size > MAX_LOG_BYTES) {
-        try { fs.unlinkSync(logPath + '.1'); } catch (_) {}
+        try { fs.unlinkSync(logPath + '.1'); } catch (err) { softFail(err) }
         fs.renameSync(logPath, logPath + '.1');
       }
-    } catch (_) {}
+    } catch (err) { softFail(err) }
     logStream = fs.createWriteStream(logPath, { flags: 'a' });
     logStream.on('error', () => { logStream = null; });
   } catch (_) {
@@ -59,7 +75,7 @@ function writeLine(line) {
     const d = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
     logStream.write(`[${p2(d.getHours())}:${p2(d.getMinutes())}:${p2(d.getSeconds())}] ${line}\n`);
-  } catch (_) {}
+  } catch (err) { softFail(err) }
 }
 
 function logLine(line) {
@@ -70,6 +86,24 @@ function logLine(line) {
 }
 
 const log = logLine;
+
+// 静默失败统一出口：不改变控制流，只把现场写进日志（同类消息只记前 20 条，避免刷屏）
+const softFailCounts = new Map();
+let softFailBusy = false;
+function softFail(err) {
+  if (softFailBusy) return; // 日志链路自己出错时不再递归
+  softFailBusy = true;
+  try {
+    const msg = (err && err.message) || String(err || 'unknown');
+    const n = (softFailCounts.get(msg) || 0) + 1;
+    softFailCounts.set(msg, n);
+    if (n <= 20) log('忽略异常: ' + msg);
+  } catch (_) {
+    // 连日志都失败就彻底放弃，保持原语义（不抛出）
+  } finally {
+    softFailBusy = false;
+  }
+}
 const setPhase = (p, extra) => {
   phase = p;
   logLine('phase -> ' + p);
@@ -125,17 +159,17 @@ function migrateUserData() {
     if (fs.existsSync(oldCfg) && !fs.existsSync(newCfg)) {
       fs.copyFileSync(oldCfg, newCfg);
     }
-  } catch (_) {}
+  } catch (err) { softFail(err) }
 }
 function readConfig() {
-  try { return JSON.parse(fs.readFileSync(configFile(), 'utf8')); } catch (_) { return {}; }
+  try { return JSON.parse(fs.readFileSync(configFile(), 'utf8').replace(/^\uFEFF/, '')); } catch (_) { return {}; }
 }
 function writeConfig(patch) {
   const cfg = Object.assign(readConfig(), patch);
   try {
     fs.mkdirSync(path.dirname(configFile()), { recursive: true });
     fs.writeFileSync(configFile(), JSON.stringify(cfg, null, 2));
-  } catch (_) {}
+  } catch (err) { softFail(err) }
 }
 
 // ---------- payload / models ----------
@@ -273,7 +307,7 @@ async function waitApi(timeoutMs) {
   while (Date.now() - t0 < timeoutMs) {
     if (await apiOnline()) return true;
     if (apiProc && apiProc.exitCode !== null) return false;
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => setTimeout(r, 250));
   }
   return false;
 }
@@ -347,7 +381,7 @@ let apiKilling = false;
 function killApi() {
   if (!apiProc || apiProc.exitCode !== null) return;
   apiKilling = true;
-  try { spawn('taskkill', ['/PID', String(apiProc.pid), '/T', '/F'], { windowsHide: true }); } catch (_) {}
+  try { spawn('taskkill', ['/PID', String(apiProc.pid), '/T', '/F'], { windowsHide: true }); } catch (err) { softFail(err) }
 }
 
 async function boot() {
@@ -379,13 +413,13 @@ async function runSelfTest() {
   await new Promise((r) => setTimeout(r, 1500));
   const shotDir = path.join(app.getPath('temp'), 'gso-selftest');
   fs.mkdirSync(shotDir, { recursive: true });
-  try { mainWindow.setSize(Number(process.env.GSO_SHOT_W) || 1280, Number(process.env.GSO_SHOT_H) || 1080); } catch (_) {}
+  try { mainWindow.setSize(Number(process.env.GSO_SHOT_W) || 1280, Number(process.env.GSO_SHOT_H) || 1080); } catch (err) { softFail(err) }
 
   const snap = async (name) => {
     try {
       const img = await mainWindow.webContents.capturePage();
       fs.writeFileSync(path.join(shotDir, name), img.toPNG());
-    } catch (_) {}
+    } catch (err) { softFail(err) }
   };
 
   if (process.env.GSO_RVC_DELETE) {
@@ -753,7 +787,7 @@ async function runSelfTest() {
       for (let i = 0; i < 90 && phase !== 'ready'; i += 1) await new Promise((r) => setTimeout(r, 2000));
       const out = await mainWindow.webContents.executeJavaScript(`(async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms));
-        const tab = [...document.querySelectorAll('.seg button')].find(b => b.textContent.trim() === '音频书');
+        const tab = [...document.querySelectorAll('.nav-item, .seg button')].find(b => (b.textContent || '').trim().includes('音频书');
         if (!tab) return 'NO_TAB';
         tab.click();
         await wait(800);
@@ -788,7 +822,7 @@ async function runSelfTest() {
       const bookText = '第一章 开端\n今天天气不错。我们一起出去走走吧。\n第二章 继续\n古之学者必有师。师者，所以传道授业解惑也。';
       const out = await mainWindow.webContents.executeJavaScript(`(async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms));
-        const tab = [...document.querySelectorAll('.seg button')].find(b => b.textContent.trim() === '音频书');
+        const tab = [...document.querySelectorAll('.nav-item, .seg button')].find(b => (b.textContent || '').trim().includes('音频书');
         if (!tab) return 'NO_TAB';
         tab.click();
         await wait(600);
@@ -829,7 +863,7 @@ async function runSelfTest() {
       const want = labelMap[process.env.GSO_SHOT_MODE || 'train'] || '训练';
       await mainWindow.webContents.executeJavaScript(`(async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms));
-        const tab = [...document.querySelectorAll('.seg button')].find(b => b.textContent.trim() === '${want}');
+        const tab = [...document.querySelectorAll('.nav-item, .seg button')].find(b => (b.textContent || '').trim().includes('${want}'));
         if (tab) tab.click();
         await wait(1200);
         if ('${process.env.GSO_SHOT_MODE || ''}' === 'profile') {
@@ -873,7 +907,7 @@ async function runSelfTest() {
     try {
       const img = await mainWindow.webContents.capturePage();
       fs.writeFileSync(path.join(shotDir, 'shot-' + n + '.png'), img.toPNG());
-    } catch (_) {}
+    } catch (err) { softFail(err) }
   }, 5000);
   try {
     const out = await mainWindow.webContents.executeJavaScript(`(async () => {
@@ -896,7 +930,7 @@ async function runSelfTest() {
       }
       return 'TIMEOUT';
     })()`);
-    try { await mainWindow.webContents.executeJavaScript((function(){const m=document.querySelector('.main'); if(m) m.scrollTop=320;})()); } catch (_) {}
+    try { await mainWindow.webContents.executeJavaScript((function(){const m=document.querySelector('.main'); if(m) m.scrollTop=320;})()); } catch (err) { softFail(err) }
     await new Promise((r) => setTimeout(r, 500));
     await snap('shot-single.png');
     log('SELFTEST: ' + out);
@@ -993,7 +1027,7 @@ async function runSelfTest() {
       const out4 = await mainWindow.webContents.executeJavaScript(`(async () => {
         const wait = (ms) => new Promise(r => setTimeout(r, ms));
         const pick = (t) => [...document.querySelectorAll('button')].find(b => (b.textContent || '').includes(t));
-        const tab = [...document.querySelectorAll('.seg button')].find(b => b.textContent.trim() === '训练');
+        const tab = [...document.querySelectorAll('.nav-item, .seg button')].find(b => (b.textContent || '').trim().includes('训练');
         if (!tab) return 'NO_TRAIN_TAB';
         tab.click();
         await wait(900);
@@ -1035,7 +1069,7 @@ async function runSelfTest() {
     try {
       const img = await mainWindow.webContents.capturePage();
       fs.writeFileSync(path.join(shotDir, 'shot-final.png'), img.toPNG());
-    } catch (_) {}
+    } catch (err) { softFail(err) }
     const pass = String(out).startsWith('OK') && batchOk && trimOk && (!process.env.GSO_TRAIN_DIR || trainOk);
     setTimeout(() => app.exit(pass ? 0 : 1), 800);
   } catch (err) {
@@ -1110,7 +1144,8 @@ function listVoices() {
       gptFile: g ? path.basename(g.rel) : ''
     });
   }
-  pairs.sort((a, b) => a.name.localeCompare(b.name));
+  // 朗读音色排前面：批量/音频书默认取第一条朗读音色
+  pairs.sort((a, b) => (a.role === b.role ? a.name.localeCompare(b.name) : a.role === 'read' ? -1 : 1));
   return { pairs };
 }
 
@@ -1122,7 +1157,7 @@ function refsIndexFile() {
 }
 function readRefs() {
   let list = [];
-  try { list = JSON.parse(fs.readFileSync(refsIndexFile(), 'utf8')); } catch (_) { return []; }
+  try { list = JSON.parse(fs.readFileSync(refsIndexFile(), 'utf8').replace(/^\uFEFF/, '')); } catch (_) { return []; }
   if (!Array.isArray(list)) return [];
   const alive = list.filter((r) => r && r.path && fs.existsSync(r.path));
   if (alive.length !== list.length) writeRefs(alive); // 清理已删除的文件
@@ -1132,7 +1167,7 @@ function writeRefs(list) {
   try {
     fs.mkdirSync(refsDir(), { recursive: true });
     fs.writeFileSync(refsIndexFile(), JSON.stringify(list, null, 2));
-  } catch (_) {}
+  } catch (err) { softFail(err) }
 }
 
 // 参考音频去重 + 规范命名（参考01-4.7s.wav）。外部文件先复制进来，不动原文件。
@@ -1143,13 +1178,13 @@ function normalizeRefs(list) {
   const kept = [];
   for (const r of list) {
     let h = '';
-    try { h = require('crypto').createHash('sha1').update(fs.readFileSync(r.path)).digest('hex'); } catch (_) {}
+    try { h = require('crypto').createHash('sha1').update(fs.readFileSync(r.path)).digest('hex'); } catch (err) { softFail(err) }
     if (h && seen.has(h)) continue;
     if (h) seen.add(h);
     let cur = r.path;
     if (!path.resolve(cur).toLowerCase().startsWith(path.resolve(dir).toLowerCase())) {
       const copy = path.join(dir, `.import-${Date.now()}-${kept.length}.wav`);
-      try { fs.copyFileSync(cur, copy); cur = copy; } catch (_) {}
+      try { fs.copyFileSync(cur, copy); cur = copy; } catch (err) { softFail(err) }
     }
     kept.push({ path: cur, text: r.text || '' });
   }
@@ -1168,7 +1203,7 @@ function normalizeRefs(list) {
       if (fs.existsSync(target)) fs.unlinkSync(target);
       fs.renameSync(p, target);
       finalPath = target;
-    } catch (_) {}
+    } catch (err) { softFail(err) }
     return { name: path.basename(finalPath, '.wav'), path: finalPath, text: kept[i].text };
   });
   writeRefs(out);
@@ -1181,7 +1216,7 @@ function seedRefs() {
     // 旧版本会生成 参考1_xxx_5.9s_clip_4.7s 这类名字，启动时自动整理一次
     const dirty = list.some((r) => /_clip|参考\d+_/i.test(r.name || ''));
     if (dirty) {
-      try { list = normalizeRefs(list); } catch (_) {}
+      try { list = normalizeRefs(list); } catch (err) { softFail(err) }
     }
     // 补收目录里存在但索引里没有的 wav（版本升级/迁移后容易丢）
     try {
@@ -1195,7 +1230,7 @@ function seedRefs() {
         added += 1;
       }
       if (added) writeRefs(list);
-    } catch (_) {}
+    } catch (err) { softFail(err) }
     return list;
   }
   const seedDir = P('output/参考音频');
@@ -1303,7 +1338,7 @@ function voiceAssetsSize(assets) {
       } else {
         bytes += st.size;
       }
-    } catch (_) {}
+    } catch (err) { softFail(err) }
   };
   assets.files.forEach(walk);
   assets.dirs.forEach(walk);
@@ -1339,10 +1374,10 @@ ipcMain.handle('voice:delete', async (_e, { name }) => {
     const bytes = voiceAssetsSize(assets);
     let removed = 0;
     for (const f of assets.files) {
-      try { fs.rmSync(f, { force: true }); removed += 1; } catch (_) {}
+      try { fs.rmSync(f, { force: true }); removed += 1; } catch (err) { softFail(err) }
     }
     for (const d of assets.dirs) {
-      try { fs.rmSync(d, { recursive: true, force: true }); removed += 1; } catch (_) {}
+      try { fs.rmSync(d, { recursive: true, force: true }); removed += 1; } catch (err) { softFail(err) }
     }
     if (assets.role) {
       const map = Object.assign({}, voiceRoles());
@@ -1469,7 +1504,7 @@ ipcMain.handle('pick-audio', async () => {
   if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
   const p = r.filePaths[0];
   let sizeMB = 0;
-  try { sizeMB = +(fs.statSync(p).size / 1048576).toFixed(1); } catch (_) {}
+  try { sizeMB = +(fs.statSync(p).size / 1048576).toFixed(1); } catch (err) { softFail(err) }
   return { ok: true, path: p, name: path.basename(p), sizeMB };
 });
 
@@ -1501,7 +1536,7 @@ async function setVoice(sovits, gpt) {
   try {
     const m = /([^/\\\\]+?)_e\\d+_s\\d+\\.pth$/i.exec(String(sovits || '')) || /([^/\\\\]+?)\\.pth$/i.exec(String(sovits || ''));
     if (m) writeConfig({ currentVoice: m[1].toLowerCase() });
-  } catch (_) {}
+  } catch (err) { softFail(err) }
   const get = (p) => new Promise((resolve, reject) => {
     http.get({ host: '127.0.0.1', port: apiPort, path: p, timeout: 60000 }, (res) => {
       const c = [];
@@ -1645,21 +1680,35 @@ function outputName(text) {
 
 // ---------- 参考音频管理 ----------
 
-function wavSeconds(file) {
+const wavDurCache = new Map();
+function wavSeconds(file, sizeHint) {
   try {
+    const size = sizeHint === undefined ? fs.statSync(file).size : sizeHint;
+    const key = file + ':' + size;
+    const hit = wavDurCache.get(key);
+    if (hit !== undefined) return hit;
     const fd = fs.openSync(file, 'r');
-    const head = Buffer.alloc(44);
-    fs.readSync(fd, head, 0, 44, 0);
-    fs.closeSync(fd);
-    if (head.toString('ascii', 0, 4) !== 'RIFF') return 0;
+    const head = Buffer.alloc(36);
+    try {
+      fs.readSync(fd, head, 0, 36, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (head.toString('ascii', 0, 4) !== 'RIFF') {
+      wavDurCache.set(key, 0);
+      return 0;
+    }
     const channels = head.readUInt16LE(22) || 1;
     const rate = head.readUInt32LE(24) || 32000;
     const bits = head.readUInt16LE(34) || 16;
-    const dataBytes = Math.max(0, fs.statSync(file).size - 44);
-    return dataBytes / (rate * channels * (bits / 8));
-  } catch (_) { return 0; }
+    const dur = Math.max(0, size - 44) / (rate * channels * (bits / 8));
+    if (wavDurCache.size > 3000) wavDurCache.clear();
+    wavDurCache.set(key, dur);
+    return dur;
+  } catch (_) {
+    return 0;
+  }
 }
-
 function safeBase(name) {
   return String(name || 'ref')
     .replace(/_clip(?:_.*)?$/i, '')
@@ -1672,7 +1721,7 @@ ipcMain.handle('refs:delete', (_e, { path: p }) => {
   try {
     const list = readRefs().filter((r) => r.path !== p);
     writeRefs(list);
-    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (_) {}
+    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch (err) { softFail(err) }
     return { ok: true };
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
@@ -1702,7 +1751,7 @@ ipcMain.handle('models:list', () => {
       if (pair.sovits) activeSet.add(pair.sovits.split('/').pop());
       if (pair.gpt) activeSet.add(pair.gpt.split('/').pop());
     }
-  } catch (_) {}
+  } catch (err) { softFail(err) }
   for (const dirName of fs.existsSync(root) ? fs.readdirSync(root) : []) {
     if (!/^(SoVITS|GPT)_weights/.test(dirName)) continue;
     const dir = path.join(root, dirName);
@@ -1738,7 +1787,7 @@ ipcMain.handle('models:delete', (_e, { path: p }) => {
         if (pair.sovits) active.add(pair.sovits.split('/').pop());
         if (pair.gpt) active.add(pair.gpt.split('/').pop());
       }
-    } catch (_) {}
+    } catch (err) { softFail(err) }
     if (active.has(path.basename(p))) {
       return { ok: false, error: '这是当前音色正在使用的权重，换掉或训练新版本后再删' };
     }
@@ -1749,15 +1798,15 @@ ipcMain.handle('models:delete', (_e, { path: p }) => {
   }
 });
 
-ipcMain.handle('outputs:list', () => {
+ipcMain.handle('outputs:list', async () => {
   const root = path.join(payloadRoot(), 'output');
   const out = [];
   if (!fs.existsSync(root)) return out;
   const push = (file, group) => {
     try {
       const s = fs.statSync(file);
-      out.push({ path: file, name: path.basename(file), group, sizeMB: +(s.size / 1048576).toFixed(2), mtime: s.mtime.toISOString(), dur: +wavSeconds(file).toFixed(2) });
-    } catch (_) {}
+      out.push({ path: file, name: path.basename(file), group, sizeMB: +(s.size / 1048576).toFixed(2), mtime: s.mtime.toISOString(), size: s.size, dur: 0 });
+    } catch (err) { softFail(err) }
   };
   for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
     if (entry.isFile() && entry.name.endsWith('.wav')) {
@@ -1770,6 +1819,10 @@ ipcMain.handle('outputs:list', () => {
       for (const f of fs.readdirSync(dir)) if (f.endsWith('.wav')) push(path.join(dir, f), entry.name.replace('batch_', '批量 '));
     }
   }
+  await mapLimit(out, 16, async (it) => {
+    it.dur = +wavSeconds(it.path, it.size).toFixed(2);
+    delete it.size;
+  });
   out.sort((a, b) => (a.mtime < b.mtime ? 1 : -1));
   return out;
 });
@@ -2080,7 +2133,7 @@ function runPy(args, env, onLine, opts) {
 ipcMain.handle('train:cancel', () => {
   trainCanceled = true;
   if (trainProc && trainProc.exitCode === null) {
-    try { spawn('taskkill', ['/PID', String(trainProc.pid), '/T', '/F'], { windowsHide: true }); } catch (_) {}
+    try { spawn('taskkill', ['/PID', String(trainProc.pid), '/T', '/F'], { windowsHide: true }); } catch (err) { softFail(err) }
   }
   return true;
 });
@@ -2133,7 +2186,13 @@ ipcMain.handle('train:prepare', async (_e, opts) => {
 
   // 1. 切片
   step({ step: 'slice', status: 'running' });
-  let r = await runPy(['tools/slice_audio.py', opts.inputDir, slicedDir, '-34', '4000', '300', '10', '500', '0.9', '0.25', '0', '1'], {}, line);
+  // 唱歌素材留更长、静音阈值放宽；朗读用默认的短切片
+  const role = String((opts && opts.role) || 'read') === 'sing' ? 'sing' : 'read';
+  const sliceArgs = role === 'sing'
+    ? ['-30', '5000', '300', '10', '500', '0.9', '0.25', '0', '1']
+    : ['-34', '4000', '300', '10', '500', '0.9', '0.25', '0', '1'];
+  line('切片模式：' + (role === 'sing' ? '唱歌（5~15 秒 / -30dB）' : '朗读（3~10 秒 / -34dB）'));
+  let r = await runPy(['tools/slice_audio.py', opts.inputDir, slicedDir, ...sliceArgs], {}, line);
   if (r.code !== 0 || trainCanceled) { step({ step: 'slice', status: 'failed' }); return { ok: false, error: '切片失败' }; }
   const slices = fs.readdirSync(slicedDir).filter((f) => f.endsWith('.wav'));
   if (!slices.length) { step({ step: 'slice', status: 'failed' }); return { ok: false, error: '没有切出音频片段' }; }
@@ -2241,7 +2300,7 @@ ipcMain.handle('train:start', async (_e, opts) => {
   const restoreApi = async () => {
     if (!wasOnline) return;
     send('train:log', '训练结束，重新启动推理服务…');
-    try { startApi(); } catch (_) {}
+    try { startApi(); } catch (err) { softFail(err) }
     await waitApi(300000);
     setPhase('ready');
   };
@@ -2250,7 +2309,7 @@ ipcMain.handle('train:start', async (_e, opts) => {
   // 避免 lightning 尝试从旧 ckpt 续训
   const oldS1 = path.join(optDir, 'logs_s1_v2Pro');
   for (const f of fs.readdirSync(oldS1)) {
-    if (f.endsWith('.ckpt')) { try { fs.unlinkSync(path.join(oldS1, f)); } catch (_) {} }
+    if (f.endsWith('.ckpt')) { try { fs.unlinkSync(path.join(oldS1, f)); } catch (err) { softFail(err) } }
   }
 
   // SoVITS
@@ -2457,7 +2516,7 @@ function rvcCandidates() {
   try {
     const cfg = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'config.json'), 'utf8'));
     if (cfg.rvcRoot) list.push(cfg.rvcRoot);
-  } catch (_) {}
+  } catch (err) { softFail(err) }
   list.push(path.join(path.dirname(app.getPath('exe')), 'rvc'));
   list.push('E:\\01-项目开发\\RVC');
   return list;
@@ -2492,7 +2551,7 @@ ipcMain.handle('rvc:delete', (_e, { path: weightPath }) => {
         fs.rmSync(p, { force: true });
         bytes += st.size;
         deleted.push(path.basename(p));
-      } catch (_) {}
+      } catch (err) { softFail(err) }
     };
     del(full);
     if (fs.existsSync(idir)) {
@@ -2533,7 +2592,7 @@ ipcMain.handle('rvc:prune', () => {
           fs.unlinkSync(path.join(wdir, item.f));
           deleted += 1;
           freed += item.size;
-        } catch (_) {}
+        } catch (err) { softFail(err) }
       }
     }
     return { ok: true, deleted, freedMB: +(freed / 1048576).toFixed(1) };
@@ -2594,7 +2653,7 @@ function asciiIndexPath(indexPath) {
 
 ipcMain.handle('rvc:cancel', () => {
   if (rvcProc) {
-    try { spawn('taskkill', ['/PID', String(rvcProc.pid), '/T', '/F'], { windowsHide: true }); } catch (_) {}
+    try { spawn('taskkill', ['/PID', String(rvcProc.pid), '/T', '/F'], { windowsHide: true }); } catch (err) { softFail(err) }
     rvcProc = null;
   }
   return { ok: true };
@@ -2629,7 +2688,7 @@ ipcMain.handle('profile:analyze', async (_e, opts) => {
         try {
           const o = JSON.parse(line);
           if (o.type === 'done') done = o;
-        } catch (_) {}
+        } catch (err) { softFail(err) }
       }
       if (!done) return { ok: false, error: '人声分离失败：' + String(r.err || '').slice(-200) };
       target = done.vocal;
@@ -2642,7 +2701,7 @@ ipcMain.handle('profile:analyze', async (_e, opts) => {
       try {
         const o = JSON.parse(s);
         if (o && typeof o.ok === 'boolean') profile = o;
-      } catch (_) {}
+      } catch (err) { softFail(err) }
     }
     if (!profile) return { ok: false, error: '分析失败：' + String(r.err || r.out || '').slice(-200) };
     if (!profile.ok) return { ok: false, error: profile.error || '分析失败' };
@@ -2650,7 +2709,7 @@ ipcMain.handle('profile:analyze', async (_e, opts) => {
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   } finally {
-    if (work) { try { fs.rmSync(work, { recursive: true, force: true }); } catch (_) {} }
+    if (work) { try { fs.rmSync(work, { recursive: true, force: true }); } catch (err) { softFail(err) } }
   }
 });
 ipcMain.handle('rvc:convert', async (_e, opts) => {
@@ -2693,7 +2752,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
           const o = JSON.parse(line);
           if (o.type === 'done') done = o;
           if (o.type === 'error') throw new Error(o.message);
-        } catch (_) {}
+        } catch (err) { softFail(err) }
       }
       if (!done) throw new Error('人声分离失败: ' + (r.err || '').slice(-200));
       log('翻唱：分离完成 ' + Math.round((Date.now() - sepStart) / 1000) + 's code=' + r.code);
@@ -2703,7 +2762,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
 
     send2('loading-model');
     // 释放显存：暂停 TTS 服务
-    try { killApi(); } catch (_) {}
+    try { killApi(); } catch (err) { softFail(err) }
     await new Promise((res) => setTimeout(res, 2500));
 
     const conv = path.join(work, 'converted_vocal.wav');
@@ -2760,15 +2819,15 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
       for (const line of sr.out.split(/\r?\n/)) {
         const s = line.trim();
         if (!s.startsWith('{')) continue;
-        try { const o = JSON.parse(s); if (o.ok) score = o; } catch (_) {}
+        try { const o = JSON.parse(s); if (o.ok) score = o; } catch (err) { softFail(err) }
       }
-    } catch (_) {}
+    } catch (err) { softFail(err) }
 
-    try { await boot(); } catch (_) {}
+    try { await boot(); } catch (err) { softFail(err) }
     send2('done', { path: outFile, score });
     return { ok: true, path: outFile, dir: work, vocal, inst, score };
   } catch (err) {
-    try { await boot(); } catch (_) {}
+    try { await boot(); } catch (err) { softFail(err) }
     log('翻唱失败：' + String(err.message || err));
     return { ok: false, error: String(err.message || err) };
   }
@@ -2782,7 +2841,7 @@ function createWindow() {
     icon: path.join(__dirname, '..', 'build', 'icon.ico'),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
-      contextIsolation: true, nodeIntegration: false, sandbox: false
+      contextIsolation: true, nodeIntegration: false, sandbox: true
     }
   });
 
@@ -2831,5 +2890,5 @@ process.on('unhandledRejection', (err) => {
   logLine('UNHANDLED ' + String(err && err.stack ? err.stack : err));
 });
 
-app.on('before-quit', () => { quitting = true; killApi(); if (trainProc && trainProc.exitCode === null) { try { spawn('taskkill', ['/PID', String(trainProc.pid), '/T', '/F'], { windowsHide: true }); } catch (_) {} } });
+app.on('before-quit', () => { quitting = true; killApi(); if (trainProc && trainProc.exitCode === null) { try { spawn('taskkill', ['/PID', String(trainProc.pid), '/T', '/F'], { windowsHide: true }); } catch (err) { softFail(err) } } });
 app.on('window-all-closed', () => { quitting = true; killApi(); app.quit(); });

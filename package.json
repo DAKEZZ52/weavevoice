@@ -1,12 +1,13 @@
 {
   "name": "weavevoice",
-  "version": "2.1.8",
+  "version": "1.0.0",
   "description": "织声 WeaveVoice —— 本地 AI 语音合成与音色微调桌面端",
   "author": {
-    "name": "DAKEZZ52",
+    "name": "Koason",
     "email": "983064062@qq.com"
   },
   "license": "MIT",
+  "copyright": "Copyright © 2026 Koason (QQ 983064062)",
   "main": "electron/main.js",
   "scripts": {
     "start": "electron .",
@@ -28,6 +29,7 @@
   },
   "build": {
     "appId": "com.dakezz.weavevoice",
+    "copyright": "Copyright © 2026 Koason (QQ 983064062)",
     "productName": "织声",
     "executableName": "WeaveVoice",
     "directories": {

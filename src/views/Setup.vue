@@ -71,10 +71,10 @@ async function run() {
       <div class="brand">
         <div class="logo">
           <svg width="30" height="30" viewBox="0 0 34 34" fill="none">
-            <rect x="6" y="12" width="3.2" height="10" rx="1.6" fill="#ff8a3d"/>
-            <rect x="12.2" y="8" width="3.2" height="18" rx="1.6" fill="#ff8a3d"/>
-            <rect x="18.4" y="5" width="3.2" height="24" rx="1.6" fill="#ffb26b"/>
-            <rect x="24.6" y="9.5" width="3.2" height="15" rx="1.6" fill="#ff8a3d"/>
+            <rect x="6" y="12" width="3.2" height="10" rx="1.6" fill="var(--accent)"/>
+            <rect x="12.2" y="8" width="3.2" height="18" rx="1.6" fill="var(--accent)"/>
+            <rect x="18.4" y="5" width="3.2" height="24" rx="1.6" fill="var(--accent)"/>
+            <rect x="24.6" y="9.5" width="3.2" height="15" rx="1.6" fill="var(--accent)"/>
           </svg>
         </div>
         <div>
@@ -96,6 +96,8 @@ async function run() {
         <button class="ghost" @click="showLog = !showLog">{{ showLog ? '收起日志' : '查看日志' }}</button>
       </div>
 
+      <div class="credit">作者 Koason · QQ 983064062　|　Copyright © 2026 Koason</div>
+
       <pre v-if="showLog" class="log mono">{{ logs.join('\n') }}</pre>
     </div>
   </div>
@@ -106,48 +108,47 @@ async function run() {
   height: 100%;
   display: grid;
   place-items: center;
-  background:
-    radial-gradient(900px 480px at 12% -8%, rgba(255, 138, 61, .10), transparent 60%),
-    radial-gradient(700px 420px at 108% 112%, rgba(69, 200, 160, .07), transparent 55%),
-    var(--bg);
+  background: var(--bg);
 }
 .card {
-  width: 640px;
+  width: 560px;
   max-width: 92vw;
-  background: linear-gradient(180deg, var(--panel), var(--panel-2));
+  background: var(--panel);
   border: 1px solid var(--line);
-  border-radius: 18px;
-  padding: 28px 30px 24px;
-  box-shadow: var(--shadow);
+  border-radius: var(--radius);
+  padding: 20px 22px 18px;
 }
-.brand { display: flex; align-items: center; gap: 14px; margin-bottom: 22px; }
+.brand { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
 .logo {
-  width: 52px; height: 52px; border-radius: 15px;
-  background: linear-gradient(160deg, #262b34, #171a20);
-  border: 1px solid var(--accent-line);
+  width: 40px; height: 40px;
+  border-radius: var(--radius);
+  background: var(--panel-2);
+  border: 1px solid var(--line);
   display: grid; place-items: center;
-  box-shadow: inset 0 0 18px rgba(255, 138, 61, .10);
 }
-.name { font-size: 17px; font-weight: 700; letter-spacing: .4px; }
-.sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
-h1 { font-size: 20px; margin: 0 0 8px; }
-.hint { margin: 0 0 18px; }
-.bar { height: 8px; border-radius: 999px; background: #0e1115; border: 1px solid #252b34; overflow: hidden; }
+.name { font-size: 14px; font-weight: 600; }
+.sub { color: var(--muted); font-size: 12.5px; margin-top: 1px; }
+h1 { font-size: 15px; margin: 0 0 6px; }
+.hint { margin: 0 0 14px; }
+.bar { height: 6px; border-radius: 0; background: var(--bg-2); border: 1px solid var(--line); overflow: hidden; }
 .bar > i {
-  display: block; height: 100%; width: 0; border-radius: 999px;
-  background: linear-gradient(90deg, #ff8a3d, #ffb26b);
+  display: block; height: 100%; width: 0;
+  background: var(--accent);
   transition: width .25s ease;
 }
 .bar.indet > i { width: 35%; animation: slide 1.2s ease-in-out infinite; }
 @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
-.detail { margin-top: 8px; font-size: 11.5px; color: var(--muted); height: 16px; }
-.actions { display: flex; gap: 10px; margin-top: 18px; }
-.actions button { flex: 1; height: 42px; }
-.actions .ghost { flex: 0 0 120px; }
+.detail { margin-top: 6px; font-size: 12.5px; color: var(--muted); height: 16px; }
+.actions { display: flex; gap: 8px; margin-top: 14px; }
+.actions button { flex: 1; height: 30px; }
+.actions .ghost { flex: 0 0 110px; }
+.credit { margin-top: 12px; font-size: 11.5px; color: var(--muted-2); text-align: center; }
 .log {
-  margin: 16px 0 0; height: 160px; overflow: auto; background: #0d1014;
-  border: 1px solid #242a33; border-radius: 10px; padding: 10px 12px;
-  font-size: 11.5px; line-height: 1.55; color: #909cae; white-space: pre-wrap;
+  margin: 12px 0 0; height: 150px; overflow: auto;
+  background: var(--inset);
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  font-size: 12.5px; line-height: 1.5; color: var(--muted); white-space: pre-wrap;
   user-select: text;
 }
 </style>

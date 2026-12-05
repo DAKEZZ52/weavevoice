@@ -5,3 +5,8 @@ payload.7z
 payload-stage/
 *.log
 .DS_Store
+/assets/
+tools/
+train_data/
+*.part
+__pycache__/

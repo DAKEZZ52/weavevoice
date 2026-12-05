@@ -1,4 +1,5 @@
 <script setup>
+import Slider from '../components/Slider.vue';
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 
 const props = defineProps({ ready: { type: Boolean, default: false } });
@@ -291,17 +292,17 @@ async function openBook(b) {
 
         <div class="field">
           <div class="field-label"><span>章节间隔</span><b class="mono">{{ gapSec }} 秒</b></div>
-          <input v-model="gapSec" type="range" min="0" max="3" step="0.1" />
+          <Slider v-model="gapSec" :min="0" :max="3" :step="0.1" />
         </div>
 
         <div class="field">
           <div class="field-label"><span>语速</span><b class="mono">{{ Number(speed).toFixed(2) }}</b></div>
-          <input v-model="speed" type="range" min="0.7" max="1.4" step="0.05" />
+          <Slider v-model="speed" :min="0.7" :max="1.4" :step="0.05" />
         </div>
 
         <div class="field">
           <div class="field-label"><span>每章上限</span><b class="mono">{{ maxChars }} 字</b></div>
-          <input v-model="maxChars" type="range" min="500" max="8000" step="500" />
+          <Slider v-model="maxChars" :min="500" :max="8000" :step="500" />
         </div>
 
         <div class="inspector-sep"></div>
@@ -331,37 +332,64 @@ async function openBook(b) {
 </template>
 
 <style scoped>
+
 .head-actions { display: flex; gap: 6px; }
+
 .book-text { width: 100%; min-height: 220px; max-height: 360px; resize: vertical; font-size: 13.5px; line-height: 1.75; }
-.meta-row { display: flex; justify-content: space-between; margin-top: 8px; font-size: 11.5px; color: var(--muted-2); }
+
+.meta-row { display: flex; justify-content: space-between; margin-top: 8px; font-size: 12.5px; color: var(--muted-2); }
+
 .detail { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 10px; }
+
 .detail-head { display: flex; align-items: center; gap: 10px; font-size: 12.5px; margin-bottom: 8px; }
+
 .detail-head .spacer { flex: 1; }
-.detail-head .muted { font-size: 11px; }
+
+.detail-head .muted { font-size: 12.5px; }
+
 .chapter-row .state { width: 52px; }
+
 .chapter-list { max-height: 240px; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+
 .chapter-row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; border: 1px solid transparent; font-size: 12.5px; }
+
 .chapter-row:hover { background: var(--panel-2); }
+
 .chapter-row.running { border-color: var(--accent-line); background: var(--accent-soft); }
+
 .chapter-row.done { border-color: rgba(74, 222, 128, .2); }
-.chapter-row .idx { color: var(--muted-2); font-size: 11px; }
+
+.chapter-row .idx { color: var(--muted-2); font-size: 12.5px; }
+
 .chapter-row .title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chapter-row .meta { color: var(--muted-2); font-size: 11px; }
-.chapter-row .state { color: var(--ok); font-size: 11px; width: 40px; text-align: right; }
+
+.chapter-row .meta { color: var(--muted-2); font-size: 12.5px; }
+
+.chapter-row .state { color: var(--ok); font-size: 12.5px; width: 40px; text-align: right; }
+
 .bar { height: 3px; border-radius: 2px; background: var(--line-soft); overflow: hidden; margin: 6px 0 12px; }
+
 .bar i { display: block; height: 100%; background: var(--accent); transition: width .3s ease; }
-.line { color: var(--muted-2); font-size: 11.5px; margin-bottom: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.line { color: var(--muted-2); font-size: 12.5px; margin-bottom: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .actions { display: flex; align-items: center; gap: 10px; }
-.primary { height: 34px; padding: 0 20px; border-radius: 8px; background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 650; font-size: 13px; }
+
+.primary { height: 28px; padding: 0 16px; }
+
 .primary:disabled { opacity: .6; }
-.hint { font-size: 11px; }
+
 .ok { margin-top: 10px; font-size: 12px; color: var(--ok); word-break: break-all; }
-.alert { margin-top: 10px; border: 1px solid rgba(228, 103, 95, .32); background: rgba(228, 103, 95, .07); color: #e6a3a0; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+
 .list { display: flex; flex-direction: column; gap: 2px; max-height: 200px; overflow: auto; }
+
 .row { display: flex; align-items: center; gap: 10px; padding: 6px 10px; border-radius: 8px; font-size: 12.5px; }
+
 .row:hover { background: var(--panel-2); }
+
 .row .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.row .meta { color: var(--muted-2); font-size: 11px; }
-.empty { color: var(--muted-2); font-size: 12px; padding: 12px 6px; }
-.mini { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; background: transparent; border: 1px solid transparent; color: var(--muted); }
+
+.row .meta { color: var(--muted-2); font-size: 12.5px; }
+
+.mini { background: transparent; border-color: transparent; color: var(--muted); }
 </style>

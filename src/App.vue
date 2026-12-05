@@ -17,7 +17,8 @@ function applyTheme(name) {
 onMounted(async () => {
   // 截图/测试时可通过 ?theme= 强制指定
   const forced = new URLSearchParams(location.search).get('theme');
-  const saved = forced || localStorage.getItem('vs-theme') || 'light';
+  // 主题存储键升级到 v2：默认跟随系统浅色，老版本存的 graphite 不再沿用
+  const saved = forced || localStorage.getItem('vs-theme-3') || 'light';
   applyTheme(saved);
   window.addEventListener('vs-theme', (e) => applyTheme(e.detail));
 

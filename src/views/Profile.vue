@@ -80,6 +80,14 @@ async function refreshRefs() {
 
 onMounted(() => {
   refreshRefs();
+  // 重开应用还能看到上次测声结果
+  try {
+    const cached = localStorage.getItem('vs-profile');
+    if (cached) {
+      const p = JSON.parse(cached);
+      if (p && p.ok) profile.value = p;
+    }
+  } catch (_) {}
   const preset = new URLSearchParams(String(location.hash || '').replace(/^#/, '')).get('clip');
   if (preset) {
     file.value = preset;
@@ -104,6 +112,23 @@ async function useRefAudio() {
 
 function goCover(shift) {
   window.dispatchEvent(new CustomEvent('vs-open-cover', { detail: { pitch: Number(shift) || 0 } }));
+}
+
+const rec = computed(() => (profile.value && profile.value.recommend ? profile.value.recommend : null));
+
+function goTrain() {
+  const r = rec.value;
+  if (!r) return;
+  try {
+    localStorage.setItem('vv-train-prefill', JSON.stringify({
+      voiceRole: r.role,
+      s2Epochs: r.s2Epochs,
+      s1Epochs: r.s1Epochs,
+      batch: r.batch,
+      from: profile.value ? profile.value.voiceType : ""
+    }));
+  } catch (_) {}
+  window.dispatchEvent(new CustomEvent('vs-open-train'));
 }
 
 async function analyze() {
@@ -152,6 +177,27 @@ async function analyze() {
           <div><span>音色亮度</span><b class="mono">{{ profile.centroid }} Hz</b></div>
           <div><span>谐波/噪声</span><b class="mono">{{ profile.harmonicRatio }}</b></div>
           <div><span>动态范围</span><b class="mono">{{ profile.dynamic }}×</b></div>
+        </div>
+      </section>
+
+      <section v-if="profile && rec" class="card">
+        <div class="editor-head">
+          <span>训练推荐参数</span>
+          <span class="muted">{{ rec.roleLabel }}音色 · 置信度 {{ rec.confidence === 'high' ? '高' : rec.confidence === 'medium' ? '中' : '低' }} · 按这段 {{ profile.seconds }} 秒音频估的</span>
+        </div>
+        <div class="stats">
+          <div><span>S2 轮数</span><b class="mono">{{ rec.s2Epochs }}</b></div>
+          <div><span>S1 轮数</span><b class="mono">{{ rec.s1Epochs }}</b></div>
+          <div><span>batch</span><b class="mono">{{ rec.batch }}</b></div>
+          <div><span>切片长度</span><b class="mono">{{ rec.slice }}</b></div>
+          <div><span>静音阈值</span><b class="mono">{{ rec.silenceDb }} dB</b></div>
+          <div><span>建议素材</span><b class="mono">≥ {{ rec.materialMinutes }} 分钟</b></div>
+        </div>
+        <ul v-if="rec.tips && rec.tips.length" class="tips">
+          <li v-for="t in rec.tips" :key="t">{{ t }}</li>
+        </ul>
+        <div class="rec-actions">
+          <button class="mini" @click="goTrain">带去训练页</button>
         </div>
       </section>
 
@@ -224,11 +270,16 @@ async function analyze() {
 </template>
 
 <style scoped>
+
 .check-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); }
-.file-name { font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.file-name { font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .actions { margin-top: 6px; }
 
+
 .range { margin: 6px 0 14px; }
+
 .range-track {
   position: relative;
   height: 26px;
@@ -237,6 +288,7 @@ async function analyze() {
   border: 1px solid var(--line);
   overflow: hidden;
 }
+
 .range-span {
   position: absolute;
   top: 0;
@@ -245,6 +297,7 @@ async function analyze() {
   border-left: 1px solid var(--accent);
   border-right: 1px solid var(--accent);
 }
+
 .range-comfort {
   position: absolute;
   top: 6px;
@@ -252,14 +305,21 @@ async function analyze() {
   background: var(--accent);
   border-radius: 3px;
 }
-.range-labels { display: flex; justify-content: space-between; font-size: 11px; margin-top: 6px; }
+
+.range-labels { display: flex; justify-content: space-between; font-size: 12.5px; margin-top: 6px; }
+
 
 .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 18px; }
+
 .stats div { display: flex; flex-direction: column; gap: 2px; }
-.stats span { font-size: 10.5px; color: var(--muted-2); }
+
+.stats span { font-size: 12px; color: var(--muted-2); }
+
 .stats b { font-size: 12.5px; font-weight: 600; }
 
+
 .songs { display: flex; flex-direction: column; }
+
 .song {
   display: grid;
   grid-template-columns: 1.3fr 0.9fr 0.8fr 0.7fr 0.7fr 0.6fr;
@@ -270,24 +330,41 @@ async function analyze() {
   border-bottom: 1px solid var(--line-soft);
   font-size: 12px;
 }
+
 .song:last-child { border-bottom: none; }
-.song.tight { opacity: .55; }`n.song .song-verdict.t0 { color: var(--ok); }`n.song .song-verdict.t1 { color: var(--warn); }
+
+.song.tight { opacity: .55; }
+
+.song .song-verdict.t0 { color: var(--ok); }
+
+.song .song-verdict.t1 { color: var(--warn); }
+
 .song-name { color: var(--text); }
-.song-artist { color: var(--muted-2); font-size: 11px; }
-.song-range { color: var(--muted); font-size: 11px; }
-.song-shift { color: var(--accent); font-size: 11px; }
-.song-verdict { color: var(--muted); font-size: 11px; text-align: right; }
+
+.song-artist { color: var(--muted-2); font-size: 12.5px; }
+
+.song-range { color: var(--muted); font-size: 12.5px; }
+
+.song-shift { color: var(--accent); font-size: 12.5px; }
+
+.song-verdict { color: var(--muted); font-size: 12.5px; text-align: right; }
+
 .song-go { justify-self: end; }
+
+.rec-actions { margin-top: 10px; display: flex; justify-content: flex-end; }
+
 .notice {
   margin-top: 10px;
   padding: 9px 11px;
   border-radius: 8px;
   border: 1px solid rgba(217, 160, 91, .38);
   background: rgba(217, 160, 91, .08);
-  color: #d8b083;
-  font-size: 11.5px;
+  color: var(--warn);
+  font-size: 12.5px;
   line-height: 1.7;
 }
+
 .tips { margin: 0; padding-left: 16px; font-size: 12px; line-height: 1.9; color: var(--muted); }
+
 .tips li::marker { color: var(--muted-2); }
 </style>

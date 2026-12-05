@@ -159,8 +159,8 @@ async function checkUpdate() {
               <b>{{ g.voice }}</b>
               <span class="tag">使用中</span>
               <select class="role-select" :value="g.role || 'read'" @change="setRole(g.voice, $event.target.value)">
-                <option value="read">朗读用</option>
-                <option value="sing">唱歌用</option>
+                <option value="read">朗读有声书</option>
+                <option value="sing">唱歌</option>
               </select>
               <span class="muted" v-if="g.active.length === 2">SoVITS + GPT 成对</span>
               <span class="muted" v-else>缺少配对文件，可能无法合成</span>
@@ -244,6 +244,9 @@ async function checkUpdate() {
         <div class="inspector-sep"></div>
 
         <div class="kv"><span>版本</span><b class="mono">{{ version }}</b></div>
+        <div class="kv"><span>作者</span><b>Koason</b></div>
+        <div class="kv"><span>联系</span><b class="mono">QQ 983064062</b></div>
+        <div class="kv"><span>版权</span><b>© 2026 Koason</b></div>
         <div class="kv"><span>音色</span><b>{{ voicesCount }} 个</b></div>
         <div class="kv"><span>运行环境</span><b class="mono ellipsis" :title="payloadPath">{{ payloadPath }}</b></div>
 
@@ -262,40 +265,68 @@ async function checkUpdate() {
 </template>
 
 <style scoped>
+
 .head-actions { display: flex; gap: 6px; }
+
 .list { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow: auto; }
+
 .row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-radius: 8px; border: 1px solid transparent; }
+
 .row:hover { background: var(--panel-2); }
+
 .row.playing { background: var(--accent-soft); border-color: var(--accent-line); }
-.badge { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); flex: 0 0 auto; }
+
+.badge { font-size: 12px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); flex: 0 0 auto; }
+
 .badge.sovits { color: var(--accent); border-color: var(--accent-line); }
+
 .badge.gpt { color: var(--warn); border-color: rgba(255, 159, 10, .35); }
+
 .badge.batch { color: var(--muted-2); }
+
 .name { flex: 1; min-width: 0; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.meta { font-size: 11px; color: var(--muted-2); flex: 0 0 auto; }
-.mini { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; background: transparent; border: 1px solid transparent; color: var(--muted); }
+
+.meta { font-size: 12.5px; color: var(--muted-2); flex: 0 0 auto; }
+
+.mini { background: transparent; border-color: transparent; color: var(--muted); }
+
 .mini.danger { color: var(--muted-2); border-color: transparent; }
+
 .mini.danger:hover { color: var(--err); background: rgba(215, 0, 21, .08); border-color: rgba(215, 0, 21, .25); }
-.empty { color: var(--muted-2); font-size: 12px; padding: 14px 8px; }
+
 .kv { display: flex; gap: 12px; padding: 5px 0; font-size: 12.5px; }
+
 .kv span { color: var(--muted); flex: 0 0 64px; }
+
 .kv b { font-weight: 500; min-width: 0; }
+
 .theme-row { display: flex; gap: 6px; }
+
 .theme-btn { flex: 1; height: 30px; font-size: 12px; background: var(--panel-2); color: var(--text-2); }
+
 .theme-btn.on { background: var(--accent); color: var(--on-accent); }
+
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .actions { display: flex; gap: 8px; margin-top: 12px; }
-.alert { margin-top: 10px; border: 1px solid rgba(228, 103, 95, .32); background: rgba(228, 103, 95, .07); color: #e6a3a0; border-radius: 8px; padding: 8px 10px; font-size: 12px; }
+
 
 .voice-group { border-top: 1px solid var(--line-soft); padding-top: 8px; margin-top: 4px; }
+
 .voice-group:first-child { border-top: none; margin-top: 0; padding-top: 0; }
+
 .group-head { display: flex; align-items: baseline; gap: 8px; padding: 2px 6px 4px; }
+
 .group-head b { font-size: 12.5px; font-weight: 650; }
+
 .group-head .spacer { flex: 1; }
+
 .voice-del { color: var(--muted-2); }
+
 .voice-del:hover:not(:disabled) { color: var(--err); background: rgba(215, 0, 21, .08); }
+
 .group-head .tag {
-  font-size: 10px;
+  font-size: 11.5px;
   line-height: 1;
   padding: 3px 7px;
   border-radius: 999px;
@@ -303,9 +334,14 @@ async function checkUpdate() {
   border: 1px solid var(--accent-line);
   background: var(--accent-soft);
 }
-.group-head .muted { font-size: 10.5px; color: var(--muted-2); }
-.role-select { min-width: 98px; height: 26px; font-size: 11.5px; padding: 0 8px; border-radius: 7px; }
+
+.group-head .muted { font-size: 12px; color: var(--muted-2); }
+
+.role-select { min-width: 98px; height: 26px; font-size: 12.5px; padding: 0 8px; border-radius: 7px; }
+
 .group-head.hist b { color: var(--muted); }
+
 .row.hist { opacity: .7; }
+
 .hist-actions { display: flex; gap: 6px; padding: 10px 6px 2px; }
 </style>

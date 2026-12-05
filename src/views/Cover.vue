@@ -1,4 +1,5 @@
 <script setup>
+import Slider from '../components/Slider.vue';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 
 const props = defineProps({
@@ -303,7 +304,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
 
         <div class="field">
           <div class="field-label"><span>检索率</span><b class="mono">{{ Number(indexRate).toFixed(2) }}</b></div>
-          <input v-model="indexRate" type="range" min="0" max="1" step="0.05" />
+          <Slider v-model="indexRate" :min="0" :max="1" :step="0.05" />
         </div>
 
         <div class="inspector-sep"></div>
@@ -314,7 +315,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
 
         <div class="field">
           <div class="field-label"><span>变调</span><b class="mono">{{ pitch > 0 ? '+' + pitch : pitch }} 半音</b></div>
-          <input v-model="pitch" type="range" min="-12" max="12" step="1" />
+          <Slider v-model="pitch" :min="-12" :max="12" :step="1" />
         </div>
 
         <div class="inspector-actions">
@@ -331,16 +332,27 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
 </template>
 
 <style scoped>
+
 .model-actions { display: flex; gap: 6px; margin-top: 2px; }
+
 .model-actions .mini { margin: 0; }
+
 .pick { display: flex; align-items: center; gap: 12px; margin: 4px 0 6px; }
+
 .pick .ellipsis { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+
 .path-row { margin-top: 10px; }
-.path-row .path { font-size: 11px; color: var(--muted-2); word-break: break-all; }
+
+.path-row .path { font-size: 12.5px; color: var(--muted-2); word-break: break-all; }
+
 .check-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); }
-.hint-text { font-size: 11.5px; color: var(--accent); text-align: center; }
+
+.hint-text { font-size: 12.5px; color: var(--accent); text-align: center; }
+
 .cover { gap: 16px; }
-.hint-text { font-size: 11px; color: var(--accent); }
+
+.hint-text { font-size: 12.5px; color: var(--accent); }
+
 
 .score {
   margin-top: 12px;
@@ -349,38 +361,66 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
   padding: 12px 14px;
   background: var(--panel-2);
 }
+
 .score.good { border-color: rgba(79, 184, 154, .45); }
+
 .score.mid { border-color: rgba(217, 160, 91, .45); }
+
 .score.bad { border-color: rgba(228, 103, 95, .45); }
+
 .score-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+
 .score-head b { font-size: 12.5px; font-weight: 600; }
+
 .score.good .score-head b { color: var(--ok); }
+
 .score.mid .score-head b { color: var(--warn); }
+
 .score.bad .score-head b { color: var(--err); }
+
 .score-num { font-size: 15px; font-weight: 650; }
-.score-grid { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 10px 0 8px; font-size: 11.5px; color: var(--muted); }
+
+.score-grid { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 10px 0 8px; font-size: 12.5px; color: var(--muted); }
+
 .score-grid b { color: var(--text); font-weight: 550; }
-.score-tip { margin: 0; font-size: 11.5px; line-height: 1.7; color: var(--muted); }
+
+.score-tip { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
+
 .score-tip:empty { display: none; }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 12px; }
+
 .head-actions { display: flex; align-items: center; gap: 8px; }
-.editor-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 24px; padding-bottom: 10px; margin-bottom: 12px; border-bottom: 1px solid var(--line-soft); font-size: 11px; letter-spacing: .06em; color: var(--muted); }
+
 .row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+
 .lbl { flex: 0 0 68px; font-size: 12px; color: var(--muted); }
+
 .sel { flex: 1; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 7px 10px; font-size: 12.5px; }
+
 .opts { display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--muted); }
+
 .num { width: 62px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 4px 6px; font-size: 12px; }
+
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
+
 .bar { height: 3px; border-radius: 2px; background: var(--line-soft); overflow: hidden; margin: 6px 0 12px; }
+
 .bar i { display: block; height: 100%; width: 0; background: var(--accent); }
+
 .bar i.active { width: 100%; animation: pulse 1.4s ease-in-out infinite; }
-@keyframes pulse { 0%, 100% { opacity: .35; } 50% { opacity: 1; } }
+ 0%, 100% { opacity: .35; }
+ 50% { opacity: 1; }
+
 .actions { display: flex; align-items: center; gap: 10px; }
-.primary { height: 34px; padding: 0 20px; border-radius: 8px; background: var(--accent); border-color: var(--accent); color: #1a1206; font-weight: 650; font-size: 13px; }
+
+.primary { height: 28px; padding: 0 16px; }
+
 .primary:disabled { opacity: .5; }
-.mini { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 8px; background: transparent; border: 1px solid transparent; color: var(--muted); }
+
+.mini { background: transparent; border-color: transparent; color: var(--muted); }
+
 .ok { margin-top: 10px; font-size: 12px; color: var(--ok); word-break: break-all; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.alert { margin-top: 10px; border: 1px solid rgba(228, 103, 95, .32); background: rgba(228, 103, 95, .07); color: #e6a3a0; border-radius: 8px; padding: 10px 12px; font-size: 12px; line-height: 1.7; }
+
 .tips { margin: 0; padding-left: 18px; font-size: 12px; color: var(--muted); line-height: 1.9; }
+
 code { background: var(--panel-2); padding: 0 4px; border-radius: 4px; }
 </style>

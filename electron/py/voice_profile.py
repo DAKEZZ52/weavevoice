@@ -76,7 +76,7 @@ def analyze(path):
     bright = '明亮' if centroid > 2600 else ('偏暗' if centroid < 1700 else '中性')
     airy = harmonic_ratio < 2.2
 
-    return {
+    result = {
         'ok': True,
         'low': round(lo, 1), 'high': round(hi, 1),
         'p20': round(p20, 1), 'p80': round(p80, 1), 'median': round(med, 1),
@@ -91,8 +91,66 @@ def analyze(path):
         'bright': bright, 'airy': bool(airy),
         'seconds': round(y.size / sr, 1),
     }
+    result['recommend'] = recommend(result)
+    return result
 
 
+
+def recommend(s):
+    """按测出来的音域/音色，给出训练这一音色时的起步参数。
+
+    数值以 payload 的 s1longer-v2.yaml（epochs 20 / batch 8）与 s2.json（epochs 100 / lr 1e-4）
+    为基线，收窄到训练页实际允许的区间（s1 5~60、s2 4~30、batch 1~8）。
+    """
+    span = float(s.get('spanSemitones') or 0)
+    dyn = float(s.get('dynamic') or 0)
+    voiced = float(s.get('voiced') or 0)
+    harmonic = float(s.get('harmonicRatio') or 0)
+
+    singing = span >= 16 or (dyn >= 6 and span >= 12)
+    role = 'sing' if singing else 'read'
+
+    if singing:
+        s2_epochs = 10 + (2 if dyn >= 6 else 0)
+        s1_epochs = 40
+        batch = 2
+        slice_sec = '5~15 秒'
+        silence_db = -30
+        material = 10
+    else:
+        s2_epochs = 8 + (2 if dyn >= 5 else 0)
+        s1_epochs = 30
+        batch = 4
+        slice_sec = '3~10 秒'
+        silence_db = -34
+        material = 4
+
+    tips = []
+    if voiced < 70:
+        tips.append('发声占比 %.0f%%，素材里静音或伴奏偏多，先分离人声再切' % voiced)
+    if harmonic and harmonic < 2.2:
+        tips.append('谐波/噪声 %.2f，气声偏多，参考音频挑 3~10 秒的干声更稳' % harmonic)
+    if span < 8:
+        tips.append('音域只有 %.1f 个半音，按朗读音色训练就够' % span)
+    if dyn and dyn < 2:
+        tips.append('动态只有 %.1f 倍，素材起伏小；想更有表现力就换情绪更明显的录音' % dyn)
+    if singing:
+        tips.append('按唱歌训练：素材尽量整段干声，避免一句话一停')
+
+    confidence = 'high' if (voiced >= 85 and harmonic >= 2.5) else ('medium' if voiced >= 70 else 'low')
+
+    return {
+        'role': role,
+        'roleLabel': '唱歌' if singing else '朗读',
+        's2Epochs': int(s2_epochs),
+        's1Epochs': int(s1_epochs),
+        'batch': int(batch),
+        'slice': slice_sec,
+        'silenceDb': silence_db,
+        'materialMinutes': material,
+        'tips': tips,
+        'confidence': confidence,
+    }
 if __name__ == '__main__':
     try:
         print(json.dumps(analyze(sys.argv[1]), ensure_ascii=False))
