@@ -13,6 +13,22 @@ $token = (($cred -split "`n") | Where-Object { $_ -like 'password=*' }) -replace
 if ($token.Length -lt 10) { Write-Host 'TOKEN_MISSING'; exit 1 }
 
 $files = Get-ChildItem $parts -File | Where-Object { $_.Name -match '\.7z\.\d{3}$' -or $_.Name -in @('SHA256SUMS.txt', '分卷说明.txt') } | Sort-Object Name
+
+# 先清掉远端已过期的分卷（本地没有的），避免新旧卷混在一起
+$want = $files | ForEach-Object { if ($_.Name -eq '分卷说明.txt') { 'MANUAL.txt' } else { $_.Name } }
+$assetJson = (& curl.exe -sS -H "Authorization: Bearer $token" -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$repo/releases/$releaseId/assets" 2>&1) -join "`n"
+try {
+  $existing = $assetJson | ConvertFrom-Json
+  foreach ($a in $existing) {
+    $stale = ($a.name -like '*.7z.0*' -and $want -notcontains $a.name)
+    $replaced = ($want -contains $a.name)
+    if ($stale -or $replaced) {
+      Write-Host ("[clean] 删除旧附件 {0}（{1}）" -f $a.name, $(if ($replaced) { '同名替换' } else { '过期' }))
+      & curl.exe -sS -X DELETE -H "Authorization: Bearer $token" "https://api.github.com/repos/$repo/releases/assets/$($a.id)" | Out-Null
+    }
+  }
+} catch { Write-Host '[clean] 跳过（列表解析失败）' }
+
 foreach ($f in $files) {
   $name = if ($f.Name -eq '分卷说明.txt') { 'MANUAL.txt' } else { $f.Name }
   $url = "https://uploads.github.com/repos/$repo/releases/$releaseId/assets?name=" + [uri]::EscapeDataString($name)
