@@ -24,7 +24,12 @@ watch(voiceRole, (now, prev) => {
 });
 
 const phase = ref('idle'); // idle|preparing|prepared|training|done|failed
+const separate = ref(false);
+const incremental = ref(false);
+const resume = ref(false);
+const resumeExp = ref('');
 const steps = ref([
+  { key: 'separate', label: '人声分离', status: 'idle', detail: '' },
   { key: 'slice', label: '切片', status: 'idle', detail: '' },
   { key: 'asr', label: '语音识别打标', status: 'idle', detail: '' },
   { key: 'text', label: '文本与 BERT 特征', status: 'idle', detail: '' },
@@ -41,6 +46,7 @@ const epochInfo = ref({ stage: '', epoch: 0, total: 0 });
 const summary = ref(null);
 
 const busy = computed(() => phase.value === 'preparing' || phase.value === 'training');
+const visibleSteps = computed(() => steps.value.filter((s) => s.key !== 'separate' || separate.value));
 const canPrepare = computed(() => !!dir.value && !busy.value && !!expName.value.trim());
 const canTrain = computed(() => phase.value === 'prepared' || phase.value === 'done');
 
@@ -109,7 +115,9 @@ async function prepare() {
     s2Epochs: Number(s2Epochs.value),
     s1Epochs: Number(s1Epochs.value),
     batch: Number(batch.value),
-    role: voiceRole.value
+    role: voiceRole.value,
+    separate: separate.value,
+    incremental: incremental.value
   });
   if (!res.ok) {
     phase.value = 'failed';
@@ -129,7 +137,9 @@ async function startTrain() {
     expName: expName.value.trim(),
     s2Epochs: Number(s2Epochs.value),
     s1Epochs: Number(s1Epochs.value),
-    batch: Number(batch.value)
+    batch: Number(batch.value),
+    resume: resume.value,
+    resumeExp: resumeExp.value.trim() || expName.value.trim()
   });
   if (!res.ok) {
     phase.value = 'failed';
@@ -162,6 +172,18 @@ function statusText(s) {
           <span class="mono dir">{{ dir || '未选择（建议 5~30 分钟同一人的干净录音）' }}</span>
         </div>
         <p class="hint">
+          <label class="sep-line">
+            <input type="checkbox" v-model="separate" :disabled="busy" />
+            先分离人声（素材带伴奏 / 整首歌时勾上，CPU 处理约 1~3 分钟/首）
+          </label>
+        </p>
+        <p class="hint">
+          <label class="sep-line">
+            <input type="checkbox" v-model="incremental" :disabled="busy" />
+            增量处理（已处理过的素材跳过，只算新增的歌；特征仍会全量重算）
+          </label>
+        </p>
+        <p class="hint">
           支持 wav / mp3 / flac / m4a。程序会自动切片（3~10 秒）、识别文字打标、提取特征；
           素材越多样（不同句子、不同语气），训出来的音色越不容易「哑」。
         </p>
@@ -175,7 +197,7 @@ function statusText(s) {
           </span>
         </div>
         <div class="steps">
-          <div v-for="(s, i) in steps" :key="s.key" class="step" :class="s.status">
+          <div v-for="(s, i) in visibleSteps" :key="s.key" class="step" :class="s.status">
             <span class="idx mono">{{ String(i + 1).padStart(2, '0') }}</span>
             <span class="label">{{ s.label }}</span>
             <span class="detail muted">{{ s.detail }}</span>
@@ -228,6 +250,26 @@ function statusText(s) {
           <span class="muted" style="font-size:11px">6GB 显存建议 1~2</span>
         </div>
 
+        <div class="inspector-sep"></div>
+
+        <div class="field">
+          <label class="sep-line">
+            <input type="checkbox" v-model="resume" :disabled="busy" />
+            从已有权重续训（加歌后不用从头练）
+          </label>
+          <input
+            v-if="resume"
+            v-model="resumeExp"
+            type="text"
+            class="mono"
+            :placeholder="expName || '音色名（默认同实验名）'"
+            :disabled="busy"
+          />
+          <span class="muted" style="font-size:11px">
+            续训会把训练起点换成本音色上次的权重，只需 20~30 轮就能收敛；勾了但没训过会提示
+          </span>
+        </div>
+
         <div class="inspector-actions">
           <button class="primary" :disabled="!canPrepare" @click="prepare">
             {{ phase === 'preparing' ? '处理中…' : '开始处理' }}
@@ -247,6 +289,7 @@ function statusText(s) {
 
 <style scoped>
 
+.sep-line { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12.5px; margin-bottom: 4px; }
 .pick-row { display: flex; align-items: center; gap: 12px; }
 
 .dir { font-size: 12.5px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

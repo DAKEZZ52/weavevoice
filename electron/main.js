@@ -2184,7 +2184,53 @@ ipcMain.handle('train:prepare', async (_e, opts) => {
   fs.mkdirSync(asrDir, { recursive: true });
   fs.mkdirSync(optDir, { recursive: true });
 
-  // 1. 切片
+  // 0. 人声分离（可选）：带伴奏的歌 / 含 BGM 的素材先拆出人声，再切片
+  let inputDir = opts.inputDir;
+  if (opts.separate) {
+    step({ step: 'separate', status: 'running' });
+    const vowDir = path.join(root, 'output', expName + '_vocal');
+    fs.mkdirSync(vowDir, { recursive: true });
+    const ff = path.join(root, 'runtime', 'ffmpeg.exe');
+    const sepScript = app.isPackaged
+      ? path.join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'py', 'uvr_separate.py')
+      : path.join(__dirname, 'py', 'uvr_separate.py');
+    const audioFiles = fs.readdirSync(inputDir).filter((f) => /\.(wav|mp3|flac|m4a|aac|ogg|wma)$/i.test(f));
+    if (!audioFiles.length) {
+      step({ step: 'separate', status: 'failed' });
+      return { ok: false, error: '素材目录里没有音频文件' };
+    }
+    line('人声分离：共 ' + audioFiles.length + ' 个文件，CPU 处理，约 1~3 分钟/首');
+    let sepOk = 0;
+    for (let i = 0; i < audioFiles.length; i++) {
+      if (trainCanceled) { step({ step: 'separate', status: 'failed' }); return { ok: false, error: '已取消' }; }
+      const src = path.join(inputDir, audioFiles[i]);
+      const destVocal = path.join(vowDir, path.parse(audioFiles[i]).name + '.wav');
+      if (opts.incremental && fs.existsSync(destVocal)) { sepOk += 1; continue; }
+      const work = path.join(root, 'output', '_sep_' + Date.now());
+      fs.mkdirSync(work, { recursive: true });
+      line('分离 ' + (i + 1) + '/' + audioFiles.length + '：' + audioFiles[i]);
+      const rr = await runPy(['-u', sepScript, '--input', src, '--outdir', work, '--payload', root,
+        '--ffmpeg', ff, '--model', 'HP2_all_vocals', '--device', 'cpu'], {}, line);
+      let vocal = '';
+      for (const ln of String(rr.out || '').split(/\r?\n/)) {
+        const s = ln.trim();
+        if (!s.startsWith('{')) continue;
+        try { const o = JSON.parse(s); if (o.type === 'done' && o.vocal) vocal = o.vocal; } catch (err) { softFail(err); }
+      }
+      if (vocal && fs.existsSync(vocal)) {
+        fs.copyFileSync(vocal, destVocal);
+        sepOk += 1;
+      } else {
+        line('分离失败：' + audioFiles[i] + ' ' + String(rr.err || '').slice(-160));
+      }
+      fs.rmSync(work, { recursive: true, force: true });
+    }
+    if (!sepOk) { step({ step: 'separate', status: 'failed' }); return { ok: false, error: '人声分离全部失败，检查素材格式' }; }
+    inputDir = vowDir;
+    step({ step: 'separate', status: 'done', detail: sepOk + ' 首' });
+  }
+
+  // 1. 切片（增量模式下只切新增素材）
   step({ step: 'slice', status: 'running' });
   // 唱歌素材留更长、静音阈值放宽；朗读用默认的短切片
   const role = String((opts && opts.role) || 'read') === 'sing' ? 'sing' : 'read';
@@ -2192,16 +2238,60 @@ ipcMain.handle('train:prepare', async (_e, opts) => {
     ? ['-30', '5000', '300', '10', '500', '0.9', '0.25', '0', '1']
     : ['-34', '4000', '300', '10', '500', '0.9', '0.25', '0', '1'];
   line('切片模式：' + (role === 'sing' ? '唱歌（5~15 秒 / -30dB）' : '朗读（3~10 秒 / -34dB）'));
-  let r = await runPy(['tools/slice_audio.py', opts.inputDir, slicedDir, ...sliceArgs], {}, line);
+
+  const existingSlices = fs.readdirSync(slicedDir).filter((f) => f.endsWith('.wav'));
+  const slicedSources = new Set(existingSlices.map((f) => f.replace(/_\d{10}_\d{10}\.wav$/, '')));
+  const srcFiles = fs.readdirSync(inputDir).filter((f) => /\.(wav|mp3|flac|m4a|aac|ogg|wma)$/i.test(f));
+  const newSources = opts.incremental ? srcFiles.filter((f) => !slicedSources.has(path.parse(f).name)) : srcFiles;
+  const skipped = srcFiles.length - newSources.length;
+  if (opts.incremental && skipped > 0) line('增量处理：跳过已切片素材 ' + skipped + ' 个，只处理新增 ' + newSources.length + ' 个');
+
+  let r;
+  if (opts.incremental && skipped > 0) {
+    // 逐个切新增文件，避免整目录重切
+    for (const name of newSources) {
+      if (trainCanceled) { step({ step: 'slice', status: 'failed' }); return { ok: false, error: '已取消' }; }
+      line('切片：' + name);
+      const one = await runPy(['tools/slice_audio.py', path.join(inputDir, name), slicedDir, ...sliceArgs], {}, line);
+      if (one.code !== 0) line('该文件切片失败：' + name);
+    }
+    r = { code: 0 };
+  } else {
+    r = await runPy(['tools/slice_audio.py', inputDir, slicedDir, ...sliceArgs], {}, line);
+  }
   if (r.code !== 0 || trainCanceled) { step({ step: 'slice', status: 'failed' }); return { ok: false, error: '切片失败' }; }
   const slices = fs.readdirSync(slicedDir).filter((f) => f.endsWith('.wav'));
   if (!slices.length) { step({ step: 'slice', status: 'failed' }); return { ok: false, error: '没有切出音频片段' }; }
   step({ step: 'slice', status: 'done', detail: slices.length + ' 段' });
 
-  // 2. ASR 打标
+  // 2. ASR 打标（增量模式下只识别新切片，再合并到已有标注文件）
   step({ step: 'asr', status: 'running' });
-  r = await runPy(['tools/asr/funasr_asr.py', '-i', slicedDir, '-o', asrDir, '-s', 'large', '-l', 'zh'], { CUDA_VISIBLE_DEVICES: '-1' }, line);
-  if (r.code !== 0 || trainCanceled) { step({ step: 'asr', status: 'failed' }); return { ok: false, error: '语音识别失败：' + r.out.slice(-300) }; }
+  const prevList = fs.existsSync(asrDir) ? fs.readdirSync(asrDir).filter((f) => f.endsWith('.list'))[0] : null;
+  const prevLines = prevList ? fs.readFileSync(path.join(asrDir, prevList), 'utf8').split('\n').filter(Boolean) : [];
+  const prevSliceNames = new Set(prevLines.map((l) => path.basename(String(l).split('|')[0])));
+  const newSlices = slices.filter((f) => !prevSliceNames.has(f));
+  if (opts.incremental && prevLines.length && !newSlices.length) {
+    line('增量处理：没有新增切片，跳过语音识别');
+    step({ step: 'asr', status: 'done', detail: prevLines.length + ' 条（沿用）' });
+  } else if (opts.incremental && prevLines.length) {
+    const tmpAsr = path.join(root, 'output', expName + '_asr_new');
+    fs.rmSync(tmpAsr, { recursive: true, force: true });
+    fs.mkdirSync(tmpAsr, { recursive: true });
+    for (const f of newSlices) fs.copyFileSync(path.join(slicedDir, f), path.join(tmpAsr, f));
+    line('增量处理：只识别新增切片 ' + newSlices.length + ' 段');
+    r = await runPy(['tools/asr/funasr_asr.py', '-i', tmpAsr, '-o', tmpAsr, '-s', 'large', '-l', 'zh'], { CUDA_VISIBLE_DEVICES: '-1' }, line);
+    const addList = fs.readdirSync(tmpAsr).filter((f) => f.endsWith('.list'))[0];
+    if (r.code !== 0 || !addList) { step({ step: 'asr', status: 'failed' }); return { ok: false, error: '语音识别失败：' + String(r.out || '').slice(-300) }; }
+    const addLines = fs.readFileSync(path.join(tmpAsr, addList), 'utf8').split('\n').filter(Boolean);
+    const merged = prevLines.concat(addLines);
+    fs.writeFileSync(path.join(asrDir, prevList), merged.join('\n') + '\n', 'utf8');
+    fs.rmSync(tmpAsr, { recursive: true, force: true });
+    step({ step: 'asr', status: 'done', detail: merged.length + ' 条（新增 ' + addLines.length + '）' });
+  } else {
+    r = await runPy(['tools/asr/funasr_asr.py', '-i', slicedDir, '-o', asrDir, '-s', 'large', '-l', 'zh'], { CUDA_VISIBLE_DEVICES: '-1' }, line);
+    if (r.code !== 0 || trainCanceled) { step({ step: 'asr', status: 'failed' }); return { ok: false, error: '语音识别失败：' + String(r.out || '').slice(-300) }; }
+    step({ step: 'asr', status: 'done' });
+  }
   const listFile = fs.readdirSync(asrDir).filter((f) => f.endsWith('.list'))[0];
   if (!listFile) { step({ step: 'asr', status: 'failed' }); return { ok: false, error: '没有生成标注文件' }; }
   const listPath = path.join(asrDir, listFile);
@@ -2287,6 +2377,33 @@ ipcMain.handle('train:start', async (_e, opts) => {
     return { ok: false, error: '还没有处理好的数据集，请先点「开始处理」' };
   }
 
+  // 续训：把训练起点从上一次的权重接着练，而不是回到底模
+  const resume = !!opts.resume;
+  const resumeExp = String(opts.resumeExp || expName).trim();
+  let s2GPre = 'GPT_SoVITS/pretrained_models/v2Pro/s2Gv2Pro.pth';
+  let s1Pre = 'GPT_SoVITS/pretrained_models/s1v3.ckpt';
+  if (resume) {
+    const numOf = (s, re) => { const m = String(s).match(re); return m ? Number(m[1]) : -1; };
+    let s2files = [];
+    let s1files = [];
+    try {
+      s2files = fs.readdirSync(path.join(root, 'SoVITS_weights_v2Pro'))
+        .filter((f) => f.startsWith(resumeExp + '_e') && f.endsWith('.pth'))
+        .sort((a, b) => numOf(a, /_e(\d+)_s/) - numOf(b, /_e(\d+)_s/));
+    } catch (err) { softFail(err) }
+    try {
+      s1files = fs.readdirSync(path.join(root, 'GPT_weights_v2Pro'))
+        .filter((f) => f.startsWith(resumeExp + '-e') && f.endsWith('.ckpt'))
+        .sort((a, b) => numOf(a, /-e(\d+)/) - numOf(b, /-e(\d+)/));
+    } catch (err) { softFail(err) }
+    if (!s2files.length && !s1files.length) {
+      return { ok: false, error: '找不到「' + resumeExp + '」的可续训权重，请先完整训练一次或取消勾选续训' };
+    }
+    if (s2files.length) s2GPre = 'SoVITS_weights_v2Pro/' + s2files[s2files.length - 1];
+    if (s1files.length) s1Pre = 'GPT_weights_v2Pro/' + s1files[s1files.length - 1];
+    send('train:log', '续训：从 ' + resumeExp + ' 的权重接着练 → ' + s2GPre + ' ｜ ' + s1Pre);
+  }
+
   // 6GB 显存：训练前先把推理服务停掉，否则必 OOM
   const wasOnline = await apiOnline();
   if (wasOnline) {
@@ -2321,7 +2438,7 @@ ipcMain.handle('train:start', async (_e, opts) => {
     epochs: s2Epochs,
     eval_interval: safeMode ? 1000000 : 500,
     text_low_lr_rate: 0.4,
-    pretrained_s2G: 'GPT_SoVITS/pretrained_models/v2Pro/s2Gv2Pro.pth',
+    pretrained_s2G: s2GPre,
     pretrained_s2D: 'GPT_SoVITS/pretrained_models/v2Pro/s2Dv2Pro.pth',
     if_save_latest: true,
     if_save_every_weights: true,
@@ -2338,6 +2455,11 @@ ipcMain.handle('train:start', async (_e, opts) => {
   s2.version = 'v2Pro';
   const tmpS2 = path.join(root, '.tmp_s2.json');
   fs.writeFileSync(tmpS2, asciiJson(s2), 'utf8');
+  if (process.env.GSO_TRAIN_DRYRUN === '1') {
+    // 调试用：只生成配置、不真正训练
+    await restoreApi();
+    return { ok: true, dryRun: true, expName, resume, s2GPre, s1Pre, s2Pre: s2.train.pretrained_s2G };
+  }
 
   step({ step: 'sovits', status: 'running', total: s2Epochs });
   let lastEpoch = 0;
@@ -2402,7 +2524,7 @@ ipcMain.handle('train:start', async (_e, opts) => {
     '  random_bert: 0',
     'inference:',
     '  top_k: 15',
-    'pretrained_s1: ' + yamlStr('GPT_SoVITS/pretrained_models/s1v3.ckpt'),
+    'pretrained_s1: ' + yamlStr(s1Pre),
     'train_semantic_path: ' + yamlStr(path.join(optDir, '6-name2semantic.tsv')),
     'train_phoneme_path: ' + yamlStr(path.join(optDir, '2-name2text.txt')),
     'output_dir: ' + yamlStr(path.join(optDir, 'logs_s1_v2Pro')),
@@ -2410,6 +2532,7 @@ ipcMain.handle('train:start', async (_e, opts) => {
   ].join('\n');
   const tmpS1 = path.join(root, '.tmp_s1.yaml');
   fs.writeFileSync(tmpS1, s1Yaml, 'utf8');
+
 
   step({ step: 'gpt', status: 'running', total: s1Epochs });
   lastEpoch = 0;
