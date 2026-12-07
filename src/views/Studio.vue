@@ -87,10 +87,14 @@ const MODES = [
   { id: 'batch', label: '批量合成', icon: ICON.batch },
   { id: 'book', label: '音频书', icon: ICON.book },
   { id: 'profile', label: '测声', icon: ICON.profile },
-  { id: 'cover', label: '翻唱', icon: ICON.cover },
+  { id: 'cover', label: '翻唱', icon: ICON.cover, needsRvc: true },
   { id: 'train', label: '训练', icon: ICON.train },
   { id: 'settings', label: '设置', icon: ICON.settings }
 ];
+
+// 没装 RVC 时隐藏「翻唱」，避免点进去只看到报错
+const rvcReady = ref(true);
+const visibleModes = computed(() => MODES.filter((m) => !m.needsRvc || rvcReady.value));
 
 const PAGE = {
   single: ['单句合成', '输入一段话，用当前音色读出来'],
@@ -356,6 +360,7 @@ onMounted(async () => {
     if (e.key === 'F1') { e.preventDefault(); showGuide.value = !showGuide.value; }
   });
   window.api.state().then((s) => { if (s && s.version) appVersion.value = s.version; }).catch(() => {});
+  window.api.rvcInfo().then((r) => { rvcReady.value = !!(r && r.ok); }).catch(() => { rvcReady.value = false; });
   window.api.on('phase', (p) => {
     if (p.phase === 'ready') {      const first = !ready.value;
       ready.value = true;
@@ -631,7 +636,7 @@ function replay(item) {
 
     <div class="toolbar">
       <button
-        v-for="m in MODES" :key="m.id"
+        v-for="m in visibleModes" :key="m.id"
         class="tool" :class="{ on: mode === m.id }"
         @click="mode = m.id"
       >{{ m.label }}</button>

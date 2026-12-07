@@ -4,10 +4,21 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 
 const props = defineProps({
   ready: { type: Boolean, default: false },
-  pitchHint: { type: Number, default: null }
+  pitchHint: { type: Number, default: null },
+  // 调试/离线测试用：指定本地 rvc-lite.zip 路径，跳过下载
+  localBundle: { type: String, default: '' }
 });
 
 const info = ref({ ok: false, models: [], indices: [], root: '' });
+const installStage = ref('');
+const installPercent = ref(0);
+const installError = ref('');
+const installing = ref(false);
+
+const installText = computed(() => {
+  const m = { download: '下载中', extract: '解压中', deps: '安装依赖', done: '安装完成', failed: '安装失败' };
+  return m[installStage.value] || (installing.value ? '准备中' : '');
+});
 const inputFile = ref('');
 const fileName = ref('');
 const model = ref('');
@@ -133,6 +144,11 @@ onMounted(async () => {
   if (info.value.models && info.value.models.length) model.value = info.value.models[0].path;
   if (info.value.indices && info.value.indices.length) index.value = info.value.indices[0].path;
   offs.push(window.api.on('rvc:progress', (p) => { stage.value = p.stage; }));
+  offs.push(window.api.on('rvc:install', (p) => {
+    installStage.value = p.stage;
+    if (typeof p.percent === 'number') installPercent.value = p.percent;
+    if (p.stage === 'failed') installError.value = p.error || '安装失败';
+  }));
   offs.push(window.api.on('log', (l) => {
     logs.value.push(l);
     if (logs.value.length > 100) logs.value.splice(0, 40);
@@ -146,6 +162,29 @@ async function refresh() {
   if (r.ok) {
     info.value = r;
     if (!model.value && r.models.length) model.value = r.models[0].path;
+  } else {
+    info.value = r;
+  }
+}
+
+async function installRvc() {
+  if (installing.value) return;
+  installing.value = true;
+  installError.value = '';
+  installStage.value = 'download';
+  installPercent.value = 0;
+  try {
+    const opts = {};
+    if (props.localBundle) opts.localPath = props.localBundle;
+    const r = await window.api.rvcInstall(opts);
+    if (!r.ok) throw new Error(r.error || '安装失败');
+    installStage.value = 'done';
+    await refresh();
+  } catch (e) {
+    installError.value = String(e.message || e);
+    installStage.value = 'failed';
+  } finally {
+    installing.value = false;
   }
 }
 
@@ -218,9 +257,27 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           </span>
         </div>
 
-        <div v-if="!info.ok" class="alert">
-          没有找到 RVC 安装。{{ info.error }}<br />
-          <span class="muted">需要目录里含 <code>.venv\Scripts\python.exe</code>、<code>assets\weights</code> 和 <code>assets\indices</code>。</span>
+        <div v-if="!info.ok" class="card" style="border-color: var(--line); margin-top: 12px">
+          <div class="editor-head"><span>翻唱需要另外安装 RVC</span></div>
+          <div class="empty" style="margin: 12px">
+            <b>本机没有检测到 RVC 运行环境</b>
+            翻唱和「训练」是两套东西：训练页产出的是 <b>GPT-SoVITS</b> 音色（用于朗读、合成、有声书），
+            翻唱要用 <b>RVC</b> 的模型（<code>.pth</code> + <code>.index</code>）。
+            <br /><br />
+            点下面的按钮，程序会自动下载并安装 RVC 运行环境（约 464 MB，装到本程序目录下，卸载时删掉即可），
+            装完自动配置好路径。<b>模型仍需你自己准备</b>：把 <code>.pth</code> 放进
+            <code>rvc\assets\weights</code>，配套 <code>.index</code> 放进 <code>rvc\assets\indices</code>。
+          </div>
+          <div style="margin: 0 12px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
+            <button class="primary" :disabled="installing" @click="installRvc">
+              {{ installing ? '正在安装…' : '下载并安装 RVC（约 464 MB）' }}
+            </button>
+            <span class="muted" style="font-size: 12px">{{ installText }}</span>
+          </div>
+          <div v-if="installing || installPercent" style="margin: 0 12px 12px">
+            <div class="bar"><i :style="{ width: installPercent + '%' }"></i></div>
+          </div>
+          <div v-if="installError" class="alert" style="margin: 0 12px 12px">{{ installError }}</div>
         </div>
 
         <template v-else>

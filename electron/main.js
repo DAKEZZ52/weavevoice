@@ -2648,10 +2648,109 @@ function rvcCandidates() {
 function rvcRoot() {
   for (const p of rvcCandidates()) {
     if (!p) continue;
-    if (fs.existsSync(path.join(p, '.venv', 'Scripts', 'python.exe'))) return p;
+    // 自带 .venv（手动安装）或由本程序安装（.weavevoice-rvc.json 标记）
+    if (fs.existsSync(path.join(p, '.venv', 'Scripts', 'python.exe'))
+      || fs.existsSync(path.join(p, '.weavevoice-rvc.json'))) return p;
   }
   return '';
 }
+
+// ---------- 一键安装 RVC 推理环境 ----------
+const RVC_BUNDLE_URL = process.env.GSO_RVC_BUNDLE || 'https://github.com/DAKEZZ52/weavevoice/releases/download/weavevoice-v1.0.0/rvc-lite.zip';
+
+function httpsDownload(url, dest, onProgress) {
+  return new Promise((resolve, reject) => {
+    const follow = (u, depth) => {
+      const lib = u.startsWith('https:') ? require('https') : require('http');
+      const req = lib.get(u, { headers: { 'User-Agent': 'WeaveVoice' } }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && depth < 6) {
+          res.resume();
+          return follow(new URL(res.headers.location, u).toString(), depth + 1);
+        }
+        if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+        const total = Number(res.headers['content-length'] || 0);
+        let got = 0;
+        const out = fs.createWriteStream(dest);
+        res.on('data', (d) => { got += d.length; if (onProgress) onProgress(got, total); });
+        res.pipe(out);
+        out.on('finish', () => out.close(() => resolve(dest)));
+        out.on('error', reject);
+      });
+      req.on('error', reject);
+      req.setTimeout(60000, () => { req.destroy(new Error('下载超时')); });
+    };
+    follow(url, 0);
+  });
+}
+
+ipcMain.handle('rvc:install', async (_e, opts) => {
+  const payload = payloadRoot();
+  const target = opts && opts.target ? String(opts.target) : path.join(path.dirname(app.getPath('exe')), 'rvc');
+  const localZip = String((opts && opts.localPath) || '');
+  const url = String((opts && opts.url) || RVC_BUNDLE_URL);
+  const say = (stage, extra) => send('rvc:install', Object.assign({ stage }, extra || {}));
+  try {
+    fs.mkdirSync(target, { recursive: true });
+    let zip = localZip;
+    if (!zip) {
+      zip = path.join(app.getPath('temp'), 'rvc-lite.zip');
+      say('download', { percent: 0 });
+      const mirrors = [url, 'https://gh-proxy.com/' + url];
+      let lastErr = null;
+      for (const u of mirrors) {
+        try {
+          await httpsDownload(u, zip, (got, total) => {
+            if (total) say('download', { percent: Math.round((got / total) * 100), got, total });
+          });
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          log('RVC 包下载失败，切换备用源：' + u);
+        }
+      }
+      if (lastErr) throw lastErr;
+    }
+    say('extract', { percent: 100 });
+    const z = sevenZip();
+    const rx = await new Promise((resolve) => {
+      const pr = spawn(z, ['x', '-y', '-o' + target, zip], { windowsHide: true });
+      let out = '';
+      pr.stdout.on('data', (d) => { out += d; });
+      pr.stderr.on('data', (d) => { out += d; });
+      pr.on('close', (code) => resolve({ code, out }));
+    });
+    if (rx.code !== 0) throw new Error('解压失败：' + rx.out.slice(-200));
+
+    say('deps');
+    const py = pythonRuntime(payload);
+    const libDir = path.join(target, '.pylibs');
+    fs.mkdirSync(libDir, { recursive: true });
+    const wheels = fs.readdirSync(path.join(target, 'wheels')).filter((f) => f.endsWith('.whl'))
+      .map((f) => path.join(target, 'wheels', f));
+    const pyEnv = Object.assign({}, process.env, { PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' });
+    if (py.useBase) pyEnv.PYTHONPATH = py.site;
+    const pip = await new Promise((resolve) => {
+      const pr = spawn(py.exe, ['-m', 'pip', 'install', '--no-deps', '--no-warn-script-location', '--target', libDir, ...wheels], { env: pyEnv, windowsHide: true });
+      let out = '';
+      pr.stdout.on('data', (d) => { out += d; });
+      pr.stderr.on('data', (d) => { out += d; });
+      pr.on('close', (code) => resolve({ code, out }));
+    });
+    if (pip.code !== 0) throw new Error('依赖安装失败：' + pip.out.slice(-300));
+
+    fs.writeFileSync(path.join(target, '.weavevoice-rvc.json'), JSON.stringify({
+      installedAt: new Date().toISOString(), python: py.exe, payloadSite: py.site, libs: libDir, version: 1
+    }, null, 2), 'utf8');
+    writeConfig({ rvcRoot: target });
+    say('done');
+    log('RVC 安装完成：' + target);
+    return { ok: true, root: target };
+  } catch (err) {
+    say('failed', { error: err.message });
+    return { ok: false, error: err.message };
+  }
+});
 
 ipcMain.handle('rvc:delete', (_e, { path: weightPath }) => {
   try {
@@ -2844,7 +2943,8 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
 
   const payload = payloadRoot();
   const py = pythonRuntime(payload);
-  const rvcPy = path.join(root, '.venv', 'Scripts', 'python.exe');
+  const rvcLocal = fs.existsSync(path.join(root, '.weavevoice-rvc.json'));
+  const rvcPy = rvcLocal ? py.exe : path.join(root, '.venv', 'Scripts', 'python.exe');
   const ff = path.join(payload, 'runtime', 'ffmpeg.exe');
   const outDir = path.join(payload, 'output');
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -2899,7 +2999,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     const env2 = Object.assign({}, process.env, {
       PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
       RVC_CUDA_GRAPH: '0',
-      PYTHONPATH: root + ';' + path.join(payload, 'runtime', 'Lib', 'site-packages')
+      PYTHONPATH: root + ';' + path.join(payload, 'runtime', 'Lib', 'site-packages') + (rvcLocal ? ';' + path.join(root, '.pylibs') : '')
     });
     send2('converting');
     log('翻唱：开始转换 ' + path.basename(vocal));
