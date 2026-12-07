@@ -167,7 +167,7 @@ async function refresh() {
   }
 }
 
-async function installRvc() {
+async function installRvc(pickLocal) {
   if (installing.value) return;
   installing.value = true;
   installError.value = '';
@@ -175,8 +175,10 @@ async function installRvc() {
   installPercent.value = 0;
   try {
     const opts = {};
+    if (pickLocal) opts.pickFile = true;
     if (props.localBundle) opts.localPath = props.localBundle;
     const r = await window.api.rvcInstall(opts);
+    if (r.canceled) { installStage.value = ''; return; }
     if (!r.ok) throw new Error(r.error || '安装失败');
     installStage.value = 'done';
     await refresh();
@@ -187,6 +189,34 @@ async function installRvc() {
     installing.value = false;
   }
 }
+
+async function importModel() {
+  installError.value = '';
+  try {
+    const r = await window.api.rvcImport({});
+    if (r.canceled) return;
+    if (!r.ok) throw new Error(r.error || '导入失败');
+    await refresh();
+    const last = (r.imported || []).find((x) => x.endsWith('.pth'));
+    if (last) {
+      const hit = (info.value.models || []).find((m) => (m.name || m.path) === last);
+      if (hit) model.value = hit.path;
+    }
+  } catch (e) {
+    installError.value = String(e.message || e);
+  }
+}
+
+// 选模型时自动带出同名索引
+watch(model, (m) => {
+  if (!m) return;
+  const base = String(m).replace(/^.*[\\/]/, '').replace(/\.pth$/i, '');
+  const hit = (info.value.indices || []).find((i) => {
+    const n = String(i.name || i.path).toLowerCase();
+    return n.includes(base.toLowerCase());
+  });
+  if (hit) index.value = hit.path;
+});
 
 async function pickAudio() {
   try {
@@ -253,6 +283,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           <span>源音频</span>
           <span class="head-actions">
             <button class="mini" @click="openRvc">打开 RVC 目录</button>
+            <button class="mini" @click="importModel">导入模型…</button>
             <button class="mini" @click="refresh">刷新模型</button>
           </span>
         </div>
@@ -269,9 +300,10 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
             <code>rvc\assets\weights</code>，配套 <code>.index</code> 放进 <code>rvc\assets\indices</code>。
           </div>
           <div style="margin: 0 12px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-            <button class="primary" :disabled="installing" @click="installRvc">
+            <button class="primary" :disabled="installing" @click="installRvc()">
               {{ installing ? '正在安装…' : '下载并安装 RVC（约 464 MB）' }}
             </button>
+            <button class="mini" :disabled="installing" @click="installRvc(true)">从本地离线包安装…</button>
             <span class="muted" style="font-size: 12px">{{ installText }}</span>
           </div>
           <div v-if="installing || installPercent" style="margin: 0 12px 12px">

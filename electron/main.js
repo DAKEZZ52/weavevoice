@@ -2683,10 +2683,62 @@ function httpsDownload(url, dest, onProgress) {
   });
 }
 
+ipcMain.handle('rvc:import', async (_e, opts) => {
+  const root = rvcRoot();
+  if (!root) return { ok: false, error: '还没有安装 RVC，请先点「下载并安装 RVC」' };
+  const wdir = path.join(root, 'assets', 'weights');
+  const idir = path.join(root, 'assets', 'indices');
+  fs.mkdirSync(wdir, { recursive: true });
+  fs.mkdirSync(idir, { recursive: true });
+  let files = (opts && opts.paths) || [];
+  if (!files.length) {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      title: '选择 RVC 模型（.pth 和 .index 可以一起选）',
+      properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: 'RVC 模型', extensions: ['pth', 'index'] },
+        { name: '全部文件', extensions: ['*'] }
+      ]
+    });
+    if (r.canceled || !r.filePaths.length) return { ok: false, canceled: true };
+    files = r.filePaths;
+  }
+  const imported = [];
+  for (const src of files) {
+    if (!fs.existsSync(src)) continue;
+    const ext = path.extname(src).toLowerCase();
+    const dstDir = ext === '.index' ? idir : wdir;
+    const dst = path.join(dstDir, path.basename(src));
+    try { fs.copyFileSync(src, dst); imported.push(path.basename(src)); } catch (err) { softFail(err) }
+    // 只选了 .pth 时，把同目录里名字匹配的 .index 一起带上
+    if (ext === '.pth') {
+      const base = path.parse(src).name;
+      try {
+        const sibs = fs.readdirSync(path.dirname(src)).filter((f) => /\.index$/i.test(f) && f.toLowerCase().includes(base.toLowerCase()));
+        for (const s of sibs) {
+          fs.copyFileSync(path.join(path.dirname(src), s), path.join(idir, s));
+          if (!imported.includes(s)) imported.push(s);
+        }
+      } catch (err) { softFail(err) }
+    }
+  }
+  log('导入 RVC 模型：' + imported.join(', '));
+  return { ok: true, imported };
+});
+
 ipcMain.handle('rvc:install', async (_e, opts) => {
   const payload = payloadRoot();
   const target = opts && opts.target ? String(opts.target) : path.join(path.dirname(app.getPath('exe')), 'rvc');
-  const localZip = String((opts && opts.localPath) || '');
+  let localZip = String((opts && opts.localPath) || '');
+  if (!localZip && opts && opts.pickFile) {
+    const pick = await dialog.showOpenDialog(mainWindow, {
+      title: '选择离线包 rvc-lite.zip',
+      properties: ['openFile'],
+      filters: [{ name: 'RVC 离线包', extensions: ['zip'] }]
+    });
+    if (pick.canceled || !pick.filePaths.length) return { ok: false, canceled: true };
+    localZip = pick.filePaths[0];
+  }
   const url = String((opts && opts.url) || RVC_BUNDLE_URL);
   const say = (stage, extra) => send('rvc:install', Object.assign({ stage }, extra || {}));
   try {

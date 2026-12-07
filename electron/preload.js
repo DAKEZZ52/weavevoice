@@ -46,6 +46,7 @@ contextBridge.exposeInMainWorld('api', {
   rvcConvert: (payload) => ipcRenderer.invoke('rvc:convert', payload),
   rvcCancel: () => ipcRenderer.invoke('rvc:cancel'),
   rvcInstall: (payload) => ipcRenderer.invoke('rvc:install', payload),
+  rvcImport: (payload) => ipcRenderer.invoke('rvc:import', payload),
   bookDetail: (payload) => ipcRenderer.invoke('book:detail', payload),
   bookResume: (payload) => ipcRenderer.invoke('book:resume', payload),
   bookState: () => ipcRenderer.invoke('book:state'),
