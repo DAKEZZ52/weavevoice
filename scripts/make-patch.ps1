@@ -1,6 +1,6 @@
 ﻿param(
   [string]$Version = '',
-  [int]$Build = 0,
+  [long]$Build = 0,
   [string]$Notes = ''
 )
 
@@ -35,14 +35,9 @@ Write-Host ("使用程序目录：" + $appDir)
 $outDir = Join-Path $proj 'release\更新包'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
-# build 号：默认比上次 +1
+# build 号：默认用「年月日时分」当序号，永远递增、不会回退
 $metaFile = Join-Path $outDir 'latest.json'
-if ($Build -le 0) {
-  $Build = 1
-  if (Test-Path $metaFile) {
-    try { $Build = [int](Get-Content $metaFile -Raw | ConvertFrom-Json).build + 1 } catch { $Build = 1 }
-  }
-}
+if ($Build -le 0) { $Build = [long](Get-Date -Format 'yyMMddHHmm') }
 
 $zip = Join-Path $outDir 'app.zip'
 Remove-Item $zip -Force -ErrorAction SilentlyContinue

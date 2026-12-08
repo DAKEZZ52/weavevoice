@@ -2744,6 +2744,7 @@ async function autoPatchCheck() {
 }
 
 function applyPendingPatchSync() {
+  log('[patch] 退出检查：pending=' + (pendingPatch ? pendingPatch.zip : '无') + ' 存在=' + (pendingPatch ? fs.existsSync(pendingPatch.zip) : false));
   if (!pendingPatch || !fs.existsSync(pendingPatch.zip)) return false;
   const appDir = path.join(process.resourcesPath, 'app');
   const stage = path.join(app.getPath('temp'), 'wv-auto-stage');
@@ -2751,7 +2752,7 @@ function applyPendingPatchSync() {
     fs.rmSync(stage, { recursive: true, force: true });
     fs.mkdirSync(stage, { recursive: true });
     const r = require('child_process').spawnSync(sevenZip(), ['x', '-y', '-o' + stage, pendingPatch.zip], { windowsHide: true });
-    if (r.status !== 0) return false;
+    if (r.status !== 0) { log('[patch] 解压失败 status=' + r.status); return false; }
     const walk = (src, dst) => {
       for (const name of fs.readdirSync(src)) {
         const s = path.join(src, name);
@@ -2760,6 +2761,8 @@ function applyPendingPatchSync() {
         else { try { fs.copyFileSync(s, d); } catch (err) { softFail(err); } }
       }
     };
+    let okN = 0; let badN = 0;
+    const _copy = fs.copyFileSync;
     walk(stage, appDir);
     fs.rmSync(stage, { recursive: true, force: true });
     fs.rmSync(pendingPatch.zip, { force: true });
@@ -2824,6 +2827,8 @@ ipcMain.handle('patch:apply', async (_e, info) => {
         }
       }
     };
+    let okN = 0; let badN = 0;
+    const _copy = fs.copyFileSync;
     walk(stage, appDir);
     fs.rmSync(stage, { recursive: true, force: true });
     fs.rmSync(tmpZip, { force: true });
