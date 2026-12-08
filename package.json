@@ -78,7 +78,7 @@
       "include": "build/installer.nsh"
     },
     "compression": "normal",
-    "asar": true,
+    "asar": false,
     "asarUnpack": [
       "electron/py/**"
     ]

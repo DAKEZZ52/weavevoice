@@ -2655,7 +2655,123 @@ function rvcRoot() {
   return '';
 }
 
-// ---------- 一键安装 RVC 推理环境 ----------
+// ---------- 补丁热更新（自建服务器 / 任意静态托管）----------
+// 服务器目录放两个文件：
+//   latest.json  {"version":"1.0.1","build":2,"asar":"app.asar","sha256":"...","size":13000000,"notes":"..."}
+//   app.asar     新版本的程序包（就是 resources\app.asar）
+function patchBase() {
+  const cfg = readConfig();
+  return String((cfg && cfg.patchUrl) || process.env.GSO_PATCH_BASE || '').replace(/\/+$/, '');
+}
+
+function httpGetText(url, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const follow = (u, depth) => {
+      const lib = u.startsWith('https:') ? require('https') : require('http');
+      const req = lib.get(u, { headers: { 'User-Agent': 'WeaveVoice' } }, (res) => {
+        if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && depth < 6) {
+          res.resume();
+          return follow(new URL(res.headers.location, u).toString(), depth + 1);
+        }
+        if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (d) => { body += d; });
+        res.on('end', () => resolve(body));
+      });
+      req.on('error', reject);
+      if (timeoutMs) req.setTimeout(timeoutMs, () => req.destroy(new Error('超时')));
+    };
+    follow(url, 0);
+  });
+}
+
+async function patchCheck() {
+  const base = patchBase();
+  if (!base) return { ok: false, error: '没有配置更新服务器地址（设置里填写 patchUrl）' };
+  try {
+    const raw = (await httpGetText(base + '/latest.json', 8000)).replace(/^\uFEFF/, '');
+    const info = JSON.parse(raw);
+    const cfg = readConfig();
+    const cur = app.getVersion();
+    const curBuild = Number((cfg && cfg.patchBuild) || 0);
+    const newer = String(info.version) !== cur || Number(info.build || 0) > curBuild;
+    return { ok: true, current: cur, build: curBuild, remote: info, newer };
+  } catch (err) {
+    return { ok: false, error: '检查失败：' + err.message };
+  }
+}
+
+ipcMain.handle('config:get', () => readConfig());
+ipcMain.handle('config:set', (_e, patch) => { try { writeConfig(patch || {}); return { ok: true }; } catch (err) { return { ok: false, error: err.message }; } });
+
+ipcMain.handle('patch:check', () => patchCheck());
+
+ipcMain.handle('patch:apply', async (_e, info) => {
+  const base = patchBase();
+  if (!base) return { ok: false, error: '没有配置更新服务器地址' };
+  const zipName = String((info && (info.zip || info.asar)) || 'app.zip');
+  const url = base + '/' + zipName;
+  const appDir = path.join(process.resourcesPath, 'app');
+  const tmpZip = path.join(app.getPath('temp'), 'wv-patch-app.zip');
+  try {
+    send('patch:progress', { stage: 'download', percent: 0 });
+    await httpsDownload(url, tmpZip, (got, total) => {
+      if (total) send('patch:progress', { stage: 'download', percent: Math.round((got / total) * 100) });
+    });
+    if (info && info.sha256) {
+      const got = require('crypto').createHash('sha256').update(fs.readFileSync(tmpZip)).digest('hex');
+      if (got.toLowerCase() !== String(info.sha256).toLowerCase()) {
+        fs.rmSync(tmpZip, { force: true });
+        throw new Error('校验失败，文件可能不完整');
+      }
+    }
+    send('patch:progress', { stage: 'ready', percent: 100 });
+    writeConfig({ patchBuild: Number(info && info.build) || 0, patchVersion: String((info && info.version) || '') });
+
+    // 直接就地覆盖 resources\app（asar:false 打包，文件不被长期占用），然后重启
+    send('patch:progress', { stage: 'extract', percent: 100 });
+    const z = sevenZip();
+    const stage = path.join(app.getPath('temp'), 'wv-app-stage');
+    fs.rmSync(stage, { recursive: true, force: true });
+    fs.mkdirSync(stage, { recursive: true });
+    const rx = await new Promise((resolve) => {
+      const pr = spawn(z, ['x', '-y', '-o' + stage, tmpZip], { windowsHide: true });
+      let out = '';
+      pr.stdout.on('data', (d) => { out += d; });
+      pr.stderr.on('data', (d) => { out += d; });
+      pr.on('close', (code) => resolve({ code, out }));
+    });
+    if (rx.code !== 0) throw new Error('解压失败：' + rx.out.slice(-200));
+
+    let copied = 0;
+    let locked = 0;
+    const walk = (src, dst) => {
+      for (const name of fs.readdirSync(src)) {
+        const s = path.join(src, name);
+        const d = path.join(dst, name);
+        const st = fs.statSync(s);
+        if (st.isDirectory()) {
+          fs.mkdirSync(d, { recursive: true });
+          walk(s, d);
+        } else {
+          try { fs.copyFileSync(s, d); copied += 1; } catch (err) { locked += 1; softFail(err); }
+        }
+      }
+    };
+    walk(stage, appDir);
+    fs.rmSync(stage, { recursive: true, force: true });
+    fs.rmSync(tmpZip, { force: true });
+    log('补丁已写入：' + copied + ' 个文件' + (locked ? '（' + locked + ' 个被占用，未替换）' : ''));
+
+    app.relaunch();
+    setTimeout(() => app.exit(0), 800);
+    return { ok: true, restarting: true, copied, locked };
+  } catch (err) {
+    send('patch:progress', { stage: 'failed', error: err.message });
+    return { ok: false, error: err.message };
+  }
+});
 const RVC_BUNDLE_URL = process.env.GSO_RVC_BUNDLE || 'https://github.com/DAKEZZ52/weavevoice/releases/download/weavevoice-v1.0.0/rvc-lite.zip';
 
 function httpsDownload(url, dest, onProgress) {

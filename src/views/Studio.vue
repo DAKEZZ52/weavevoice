@@ -41,7 +41,7 @@ const MENUS = [
   ] },
   { id: 'help', label: '帮助', items: [
     { label: '使用指南', act: 'guide' },
-    { label: '检查更新', act: 'update' },
+    { label: '检查更新（补丁/安装包）', act: 'update' },
     { sep: true },
     { label: '关于 织声', act: 'about' }
   ] }
@@ -142,6 +142,24 @@ const updateLabel = computed(() => {
 });
 
 async function checkUpdate() {
+  // 先看自建服务器的补丁更新，没有配置或没新版再走原来的更新器
+  try {
+    const p = await window.api.patchCheck();
+    if (p && p.ok && p.newer) {
+      const v = p.remote.version + (p.remote.build ? ' (build ' + p.remote.build + ')' : '');
+      const notes = p.remote.notes ? '\n\n' + p.remote.notes : '';
+      const yes = window.confirm('发现新版本 ' + v + '，补丁约 ' + Math.round((p.remote.size || 0) / 1048576) + ' MB，现在更新？' + notes + '\n\n更新后会自动重启。');
+      if (yes) {
+        const r = await window.api.patchApply(p.remote);
+        if (!r.ok) error.value = r.error || '更新失败';
+      }
+      return;
+    }
+    if (p && p.ok && !p.newer) {
+      log.value.push('补丁已是最新（' + p.current + '）');
+      return;
+    }
+  } catch (_) {}
   const s = updateState.value || {};
   if (s.status === 'downloaded') {
     await window.api.updaterInstall();

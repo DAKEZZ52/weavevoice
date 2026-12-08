@@ -11,6 +11,13 @@ const playing = ref('');
 const error = ref('');
 const payloadPath = ref('');
 const version = ref('');
+const patchUrl = ref('');
+const patchSaved = ref(false);
+async function savePatchUrl() {
+  const r = await window.api.configSet({ patchUrl: String(patchUrl.value || '').trim().replace(/\/+$/, '') });
+  if (r.ok) { patchSaved.value = true; setTimeout(() => { patchSaved.value = false; }, 1500); }
+  else error.value = r.error || '保存失败';
+}
 const audioEl = ref(null);
 
 const showAll = ref(false);
@@ -68,6 +75,7 @@ async function cleanHistory() {
 const totalOutputMB = computed(() => outputs.value.reduce((s, o) => s + o.sizeMB, 0));
 
 onMounted(async () => {
+  try { const cfg = await window.api.configGet(); if (cfg && cfg.patchUrl) patchUrl.value = cfg.patchUrl; } catch (_) {}
   const st = await window.api.state();
   payloadPath.value = st.payload || '';
   version.value = st.version || '';
@@ -256,6 +264,17 @@ async function checkUpdate() {
           <button class="mini" @click="openFolder">打开安装目录</button>
           <button class="mini" @click="openLogs">打开日志</button>
           <button class="mini" @click="checkUpdate">检查更新</button>
+        </div>
+
+        <div class="field" style="margin-top: 12px">
+          <div class="field-label"><span>更新服务器</span><b class="mono" v-if="patchSaved">已保存</b></div>
+          <input v-model="patchUrl" type="text" class="mono" placeholder="https://你的服务器/weavevoice" />
+          <div style="display: flex; gap: 8px; margin-top: 6px">
+            <button class="mini" @click="savePatchUrl">保存地址</button>
+            <span class="muted" style="font-size: 11px; line-height: 1.6">
+              填静态目录地址，里面放 app.zip 和 latest.json；留空则不用服务器更新
+            </span>
+          </div>
         </div>
 
         <div v-if="error" class="alert" style="margin-top:12px">{{ error }}</div>
