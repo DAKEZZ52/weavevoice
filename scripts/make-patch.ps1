@@ -21,10 +21,16 @@ Set-Location $proj
 $pkg = Get-Content (Join-Path $proj 'package.json') -Raw | ConvertFrom-Json
 if (-not $Version) { $Version = $pkg.version }
 
-$appDir = Join-Path $proj 'release\构建\win-unpacked\resources\app'
-if (-not (Test-Path $appDir)) {
-  throw "找不到 $appDir，先运行 npm run dist 并把它移到 release\构建\ 下"
+$cands = @(
+  (Join-Path $proj 'release\构建\resources\app'),
+  (Join-Path $proj 'release\构建\win-unpacked\resources\app'),
+  (Join-Path $proj 'release\win-unpacked\resources\app')
+)
+$appDir = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+if (-not $appDir) {
+  throw "找不到 resources\app，先运行 npm run dist"
 }
+Write-Host ("使用程序目录：" + $appDir)
 
 $outDir = Join-Path $proj 'release\更新包'
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null

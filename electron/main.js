@@ -2707,6 +2707,69 @@ ipcMain.handle('config:set', (_e, patch) => { try { writeConfig(patch || {}); re
 
 ipcMain.handle('patch:check', () => patchCheck());
 
+ipcMain.handle('patch:restart', () => { applyPendingPatchSync(); app.relaunch(); setTimeout(() => app.exit(0), 300); return { ok: true }; });
+
+// ---------- 启动时自动检查并在退出时自动应用 ----------
+let pendingPatch = null; // { info, zip }
+
+async function autoPatchCheck() {
+  const base = patchBase();
+  if (!base) return;
+  const cfg = readConfig();
+  if (cfg.autoUpdate === false) return;
+  try {
+    const r = await patchCheck();
+    if (!r.ok || !r.newer) return;
+    const info = r.remote;
+    const zipPath = path.join(app.getPath('temp'), 'wv-auto-' + (info.build || Date.now()) + '.zip');
+    send('patch:progress', { stage: 'auto-download', percent: 0, info });
+    await httpsDownload(base + '/' + String(info.zip || 'app.zip'), zipPath, (got, total) => {
+      if (total) send('patch:progress', { stage: 'auto-download', percent: Math.round((got / total) * 100), info });
+    });
+    if (info.sha256) {
+      const got = require('crypto').createHash('sha256').update(fs.readFileSync(zipPath)).digest('hex');
+      if (got.toLowerCase() !== String(info.sha256).toLowerCase()) {
+        fs.rmSync(zipPath, { force: true });
+        throw new Error('校验失败');
+      }
+    }
+    pendingPatch = { info, zip: zipPath };
+    send('patch:pending', { version: info.version, build: info.build, notes: info.notes || '' });
+    log('新版本已下载完成（' + info.version + '），退出后自动应用');
+  } catch (err) {
+    log('自动更新检查失败：' + err.message);
+  }
+}
+
+function applyPendingPatchSync() {
+  if (!pendingPatch || !fs.existsSync(pendingPatch.zip)) return false;
+  const appDir = path.join(process.resourcesPath, 'app');
+  const stage = path.join(app.getPath('temp'), 'wv-auto-stage');
+  try {
+    fs.rmSync(stage, { recursive: true, force: true });
+    fs.mkdirSync(stage, { recursive: true });
+    const r = require('child_process').spawnSync(sevenZip(), ['x', '-y', '-o' + stage, pendingPatch.zip], { windowsHide: true });
+    if (r.status !== 0) return false;
+    const walk = (src, dst) => {
+      for (const name of fs.readdirSync(src)) {
+        const s = path.join(src, name);
+        const d = path.join(dst, name);
+        if (fs.statSync(s).isDirectory()) { fs.mkdirSync(d, { recursive: true }); walk(s, d); }
+        else { try { fs.copyFileSync(s, d); } catch (err) { softFail(err); } }
+      }
+    };
+    walk(stage, appDir);
+    fs.rmSync(stage, { recursive: true, force: true });
+    fs.rmSync(pendingPatch.zip, { force: true });
+    writeConfig({ patchBuild: Number(pendingPatch.info.build) || 0, patchVersion: String(pendingPatch.info.version || '') });
+    log('退出时已应用新版本 ' + (pendingPatch.info.version || ''));
+    return true;
+  } catch (err) {
+    softFail(err);
+    return false;
+  }
+}
+
 ipcMain.handle('patch:apply', async (_e, info) => {
   const base = patchBase();
   if (!base) return { ok: false, error: '没有配置更新服务器地址' };
@@ -3268,6 +3331,7 @@ if (!gotLock) {
     createWindow();
     boot();
     initUpdater();
+    setTimeout(() => { autoPatchCheck(); }, 8000);
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
@@ -3281,5 +3345,5 @@ process.on('unhandledRejection', (err) => {
   logLine('UNHANDLED ' + String(err && err.stack ? err.stack : err));
 });
 
-app.on('before-quit', () => { quitting = true; killApi(); if (trainProc && trainProc.exitCode === null) { try { spawn('taskkill', ['/PID', String(trainProc.pid), '/T', '/F'], { windowsHide: true }); } catch (err) { softFail(err) } } });
+app.on('before-quit', () => { try { applyPendingPatchSync(); } catch (err) { softFail(err) } quitting = true; killApi(); if (trainProc && trainProc.exitCode === null) { try { spawn('taskkill', ['/PID', String(trainProc.pid), '/T', '/F'], { windowsHide: true }); } catch (err) { softFail(err) } } });
 app.on('window-all-closed', () => { quitting = true; killApi(); app.quit(); });

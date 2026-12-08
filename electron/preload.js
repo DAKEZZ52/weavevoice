@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const channels = ['phase', 'log', 'download-progress', 'install-progress', 'batch:item', 'batch:done',
-  'train:step', 'train:log', 'train:epoch', 'updater', 'book:progress', 'book:chapter', 'book:export', 'rvc:install', 'rvc:progress', 'patch:progress'];
+  'train:step', 'train:log', 'train:epoch', 'updater', 'book:progress', 'book:chapter', 'book:export', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending'];
 
 contextBridge.exposeInMainWorld('api', {
   state: () => ipcRenderer.invoke('state'),
@@ -51,6 +51,7 @@ contextBridge.exposeInMainWorld('api', {
   configSet: (patch) => ipcRenderer.invoke('config:set', patch),
   patchCheck: () => ipcRenderer.invoke('patch:check'),
   patchApply: (info) => ipcRenderer.invoke('patch:apply', info),
+  patchRestart: () => ipcRenderer.invoke('patch:restart'),
   bookDetail: (payload) => ipcRenderer.invoke('book:detail', payload),
   bookResume: (payload) => ipcRenderer.invoke('book:resume', payload),
   bookState: () => ipcRenderer.invoke('book:state'),

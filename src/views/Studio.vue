@@ -48,6 +48,7 @@ const MENUS = [
 ];
 const aboutOpen = ref(false);
 const appVersion = ref('1.0.0');
+const patchReady = ref(null); // {version,build} 已下载待应用
 function toggleMenu(id) { openMenu.value = openMenu.value === id ? '' : id; }
 function closeMenu() { openMenu.value = ''; }
 function runMenu(it) {
@@ -140,6 +141,10 @@ const updateLabel = computed(() => {
   if (s.status === 'error') return '检查更新';
   return '检查更新';
 });
+
+async function patchRestartNow() {
+  try { await window.api.patchRestart(); } catch (e) { error.value = String(e.message || e); }
+}
 
 async function checkUpdate() {
   // 先看自建服务器的补丁更新，没有配置或没新版再走原来的更新器
@@ -378,6 +383,7 @@ onMounted(async () => {
     if (e.key === 'F1') { e.preventDefault(); showGuide.value = !showGuide.value; }
   });
   window.api.state().then((s) => { if (s && s.version) appVersion.value = s.version; }).catch(() => {});
+  window.api.on('patch:pending', (p) => { patchReady.value = p || {}; });
   window.api.rvcInfo().then((r) => { rvcReady.value = !!(r && r.ok); }).catch(() => { rvcReady.value = false; });
   window.api.on('phase', (p) => {
     if (p.phase === 'ready') {      const first = !ready.value;
@@ -662,6 +668,9 @@ function replay(item) {
       <button class="ghost mini" @click="openOutput">输出目录</button>
       <button class="ghost mini" @click="checkUpdate">{{ updateLabel }}</button>
       <span class="spacer"></span>
+      <button class="mini" v-if="patchReady" @click="patchRestartNow" style="color: var(--accent)">
+        新版本 {{ patchReady.version }} · 点此重启生效
+      </button>
       <span class="info">
         <span v-if="currentVoice">{{ currentVoice.name }} · {{ currentVoice.role === 'sing' ? '唱歌' : '朗读' }}</span>
         <span v-if="mode === 'single' && running"> · 合成中 {{ elapsed }}s</span>
