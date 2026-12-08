@@ -2659,9 +2659,11 @@ function rvcRoot() {
 // 服务器目录放两个文件：
 //   latest.json  {"version":"1.0.1","build":2,"asar":"app.asar","sha256":"...","size":13000000,"notes":"..."}
 //   app.asar     新版本的程序包（就是 resources\app.asar）
+const DEFAULT_PATCH_URL = 'http://47.116.205.108';
+
 function patchBase() {
   const cfg = readConfig();
-  return String((cfg && cfg.patchUrl) || process.env.GSO_PATCH_BASE || '').replace(/\/+$/, '');
+  return String((cfg && cfg.patchUrl) || process.env.GSO_PATCH_BASE || DEFAULT_PATCH_URL).replace(/\/+$/, '');
 }
 
 function httpGetText(url, timeoutMs) {
