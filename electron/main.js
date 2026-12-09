@@ -1428,6 +1428,51 @@ ipcMain.handle('open-path', (_e, { path: p }) => {
   } catch (err) { return { ok: false, error: String(err.message || err) }; }
 });
 ipcMain.handle('log-path', () => logPath);
+// 翻唱专用日志（独立文件，方便出问题时直接看）
+function coverLogPath() {
+  const dir = path.join(payloadRoot(), 'output');
+  fs.mkdirSync(dir, { recursive: true });
+  return path.join(dir, '翻唱日志.log');
+}
+function coverLog(msg) {
+  try {
+    const d = new Date();
+    const ts = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+      + ' ' + String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
+    fs.appendFileSync(coverLogPath(), '[' + ts + '] ' + String(msg) + '\r\n', 'utf8');
+  } catch (_) {}
+}
+
+ipcMain.handle('open-cover-log', async () => {
+  try {
+    const p = coverLogPath();
+    if (!fs.existsSync(p)) fs.writeFileSync(p, '', 'utf8');
+    const err = await shell.openPath(p);
+    return { ok: !err, error: err || '', path: p };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
+ipcMain.handle('cover-history', () => {
+  const cfg = readConfig();
+  return { ok: true, history: Array.isArray(cfg.coverHistory) ? cfg.coverHistory : [], last: cfg.coverLast || null };
+});
+
+// 翻唱成品统一放程序根目录下的 Switch Output
+function coverOutputDir() {
+  const root = app.isPackaged ? path.dirname(app.getPath('exe')) : path.join(__dirname, '..');
+  const dir = path.join(root, 'Switch Output');
+  fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+ipcMain.handle('open-cover-output', async () => {
+  const dir = coverOutputDir();
+  try {
+    const err = await shell.openPath(dir);
+    return { ok: !err, error: err || '' };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
+
 ipcMain.handle('open-output', async () => {
   const dir = path.join(payloadRoot(), 'output');
   try {
@@ -3182,16 +3227,18 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
   const root = rvcRoot();
   if (!root) return { ok: false, error: '没有找到 RVC 安装' };
   const input = String(opts.input || '');
-  if (!fs.existsSync(input)) return { ok: false, error: '输入文件不存在' };
+  coverLog('=== 开始转换 === 输入=' + input + ' 模型=' + String(opts.model || '') + ' 索引=' + (opts.index ? '有' : '无') + ' indexRate=' + opts.indexRate + ' protect=' + opts.protect + ' pitch=' + opts.pitch + ' balance=' + opts.balance + ' autoMix=' + opts.autoMix + ' separate=' + opts.separate);
+  writeConfig({ coverLast: { input, model: String(opts.model || ''), index: String(opts.index || ''), indexRate: Number(opts.indexRate), protect: Number(opts.protect), pitch: Number(opts.pitch) || 0, balance: Number(opts.balance), autoMix: opts.autoMix !== false, separate: opts.separate !== false } });
+  if (!fs.existsSync(input)) { coverLog('输入文件不存在，终止'); return { ok: false, error: '输入文件不存在' }; }
 
   const payload = payloadRoot();
   const py = pythonRuntime(payload);
   const rvcLocal = fs.existsSync(path.join(root, '.weavevoice-rvc.json'));
   const rvcPy = rvcLocal ? py.exe : path.join(root, '.venv', 'Scripts', 'python.exe');
   const ff = path.join(payload, 'runtime', 'ffmpeg.exe');
-  const outDir = path.join(payload, 'output');
+    const outDir = coverOutputDir();
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const work = path.join(outDir, `rvc_${stamp}`);
+  const work = path.join(payload, 'output', 'rvc_' + stamp); // 中间文件放 payload\output，成品才进 Switch Output
   fs.mkdirSync(work, { recursive: true });
   const baseName = path.basename(input).replace(/\.[^.]+$/, '').slice(0, 30);
 
@@ -3202,6 +3249,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     let inst = '';
     if (opts.separate !== false) {
       send2('separating');
+      coverLog('阶段：分离人声/伴奏 开始');
       const sepStart = Date.now();
       log('翻唱：开始分离 ' + path.basename(input));
       const sepScript = app.isPackaged
@@ -3227,6 +3275,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     }
 
     send2('loading-model');
+    coverLog('阶段：加载模型');
     // 释放显存：暂停 TTS 服务
     try { killApi(); } catch (err) { softFail(err) }
     await new Promise((res) => setTimeout(res, 2500));
@@ -3245,6 +3294,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
       PYTHONPATH: rvcLocal ? root + ';' + path.join(root, '.pylibs') : root
     });
     send2('converting');
+    coverLog('阶段：转换音色 开始 → ' + path.basename(conv));
     log('翻唱：开始转换 ' + path.basename(vocal));
     const proc = spawn(rvcPy, ['-u', '-m', 'infer.cli', '--model', String(opts.model),
       '--input', vocal, '--output', conv, '--f0-method', 'rmvpe', '--protect', String(Number(opts.protect) || 0.33),
@@ -3258,6 +3308,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     });
     rvcProc = null;
     log('翻唱：转换结束 code=' + res.code + ' 文件=' + (fs.existsSync(conv) ? '有' : '无'));
+    coverLog('阶段：转换音色 结束 code=' + res.code + ' 输出=' + (fs.existsSync(conv) ? '有' : '无') + (res.err ? (' err=' + String(res.err).slice(-200)) : ''));
     if (res.code !== 0 || !fs.existsSync(conv)) throw new Error('转换失败: ' + (res.err || '').slice(-300));
 
     send2('mixing');
@@ -3296,6 +3347,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
       if (!fused) log("翻唱：混音平衡 vocal=" + vocalGain + " inst=" + instGain);
       const filt = `[0:a]adeclick=w=55:o=90,volume=${vocalGain},aresample=48000[v];[1:a]volume=${instGain},aresample=48000[i];[v][i]amix=inputs=2:normalize=0:duration=shortest:dropout_transition=2,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.97`;
 log('翻唱：混音平衡 vocal=' + vocalGain + ' inst=' + instGain);
+      coverLog('阶段：混音 人声x' + vocalGain + ' 伴奏x' + instGain + (fused ? '（自动融合）' : ''));
       const m = await runProc(ff, ['-y', '-v', 'error', '-i', conv, '-i', inst, '-filter_complex', filt, '-ar', '44100', '-ac', '2', outFile], {});
       if (m.code !== 0) throw new Error('混音失败');
     } else {
@@ -3321,11 +3373,27 @@ log('翻唱：混音平衡 vocal=' + vocalGain + ' inst=' + instGain);
     } catch (err) { softFail(err) }
 
     try { await boot(); } catch (err) { softFail(err) }
+    // 只保留成品：按设置删掉本次的中间目录（人声/伴奏/转换中间文件）
+    try {
+      const cfg = readConfig();
+      if (cfg.cleanTemp && work && fs.existsSync(work)) {
+        fs.rmSync(work, { recursive: true, force: true });
+        log('翻唱：已清理中间文件 ' + path.basename(work));
+      }
+    } catch (err) { softFail(err) }
+    coverLog('完成 成品=' + outFile + ' 用时统计见上');
+    try {
+      const cfgH = readConfig();
+      const hist = Array.isArray(cfgH.coverHistory) ? cfgH.coverHistory : [];
+      hist.unshift({ time: new Date().toISOString(), path: outFile, name: path.basename(outFile) });
+      writeConfig({ coverHistory: hist.slice(0, 50) });
+    } catch (err) { softFail(err) }
     send2('done', { path: outFile, score });
     return { ok: true, path: outFile, dir: work, vocal, inst, score };
   } catch (err) {
     try { await boot(); } catch (err) { softFail(err) }
     log('翻唱失败：' + String(err.message || err));
+    coverLog('失败：' + String(err.message || err));
     return { ok: false, error: String(err.message || err) };
   }
 });

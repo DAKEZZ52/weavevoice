@@ -27,6 +27,8 @@ const indexRate = ref(0.75);
 const protect = ref(0.4);
 const balance = ref(60);
 const autoMix = ref(true);
+const cleanTemp = ref(false);
+async function saveCleanTemp() { try { await window.api.configSet({ cleanTemp: !!cleanTemp.value }); } catch (_) {} }
 const pitch = ref(0);
 const hintText = ref('');
 
@@ -152,9 +154,35 @@ onMounted(async () => {
     inputFile.value = preset;
     fileName.value = preset.split(/[\\\\/]/).pop();
   }
+  try { const cfg0 = await window.api.configGet(); if (cfg0 && typeof cfg0.cleanTemp !== 'undefined') cleanTemp.value = !!cfg0.cleanTemp; } catch (_) {}
   info.value = await window.api.rvcInfo();
   if (info.value.models && info.value.models.length) model.value = info.value.models[0].path;
   if (info.value.indices && info.value.indices.length) index.value = info.value.indices[0].path;
+  // 恢复上次的转换记录与参数（软件重启后不丢）
+  try {
+    const h = await window.api.coverHistory();
+    if (h && h.ok) {
+      convertHistory.value = (h.history || []).map((x) => ({
+        time: String(x.time || '').slice(11, 16),
+        name: x.name || String(x.path || '').split(/[\\/]/).pop(),
+        path: x.path,
+        voice: '完成'
+      }));
+      const last = h.last;
+      if (last) {
+        if (last.input) { inputFile.value = last.input; fileName.value = String(last.input).split(/[\\/]/).pop(); }
+        if (last.model && info.value.models.some((m) => m.path === last.model)) model.value = last.model;
+        if (last.index && (info.value.indices || []).some((i) => i.path === last.index)) index.value = last.index;
+        if (typeof last.indexRate === 'number') indexRate.value = last.indexRate;
+        if (typeof last.protect === 'number') protect.value = last.protect;
+        if (typeof last.balance === 'number') balance.value = last.balance;
+        if (typeof last.autoMix === 'boolean') autoMix.value = last.autoMix;
+        if (typeof last.separate === 'boolean') separate.value = last.separate;
+        if (typeof last.pitch === 'number') pitch.value = last.pitch;
+        if (fileName.value) pushLog('已恢复上次参数与歌曲：' + fileName.value);
+      }
+    }
+  } catch (_) {}
   offs.push(window.api.on('rvc:progress', (p) => { stage.value = p.stage; }));
   offs.push(window.api.on('rvc:install', (p) => {
     installStage.value = p.stage;
@@ -230,7 +258,8 @@ watch(model, (m) => {
   if (hit) index.value = hit.path;
 });
 
-function openOutputDir() { window.api.openOutput(); }
+function openOutputDir() { (window.api.openCoverOutput ? window.api.openCoverOutput() : window.api.openOutput()); }
+function openCoverLog() { window.api.openCoverLog(); }
 
 function copyPath() { if (result.value) navigator.clipboard.writeText(result.value.path); }
 
@@ -418,7 +447,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
       <div v-if="error" class="alert">{{ error }}</div>
 
       <section class="card">
-        <div class="editor-head"><span>本次转换</span></div>
+        <div class="editor-head"><span>最近转换</span><button class="mini" @click="openCoverLog">查看日志</button></div>
         <div class="hist-list">
           <button v-for="h in convertHistory" :key="h.path" class="hist" @click="replay(h)">
             <span class="hist-time mono">{{ h.time }}</span>
@@ -433,10 +462,15 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
         <div class="editor-head"><span>输出</span></div>
         <div class="empty">
           <b>文件写到哪里</b>
-          翻唱成品写进输出目录，文件名带时间戳，格式 WAV（44.1k / 立体声，-16 LUFS 归一）。
+          翻唱成品统一保存在程序目录下的「Switch Output」文件夹，文件名带时间戳，格式 WAV（44.1k / 立体声，-16 LUFS 归一）。
         </div>
         <div style="margin: 0 12px 12px">
           <button class="mini" @click="openOutputDir">打开输出目录</button>
+          <button class="mini" @click="openCoverLog">打开翻唱日志</button>
+          <label class="muted" style="display: inline-flex; align-items: center; gap: 6px; font-size: 11px; margin-left: 10px">
+            <input type="checkbox" v-model="cleanTemp" @change="saveCleanTemp" />
+            只保留成品，自动清理中间文件
+          </label>
         </div>
       </section>
     </div>

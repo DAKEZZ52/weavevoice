@@ -65,6 +65,9 @@ contextBridge.exposeInMainWorld('api', {
 
   logPath: () => ipcRenderer.invoke('log-path'),
   openOutput: () => ipcRenderer.invoke('open-output'),
+  openCoverOutput: () => ipcRenderer.invoke('open-cover-output'),
+  openCoverLog: () => ipcRenderer.invoke('open-cover-log'),
+  coverHistory: () => ipcRenderer.invoke('cover-history'),
   openPath: (payload) => ipcRenderer.invoke('open-path', payload),
   openDir: (payload) => ipcRenderer.invoke('open-dir', payload),
   on: (channel, cb) => {
