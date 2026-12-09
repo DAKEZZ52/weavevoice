@@ -24,6 +24,9 @@ const fileName = ref('');
 const model = ref('');
 const index = ref('');
 const indexRate = ref(0.75);
+const protect = ref(0.4);
+const balance = ref(60);
+const autoMix = ref(true);
 const pitch = ref(0);
 const hintText = ref('');
 
@@ -94,6 +97,15 @@ async function prune() {
 
 const separate = ref(true);
 const running = ref(false);
+const elapsed = ref(0);
+const logLines = ref([]);
+const convertHistory = ref([]);
+const resultUrl = ref('');
+function pushLog(msg) { const d = new Date(); const ts = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0') + ':' + String(d.getSeconds()).padStart(2,'0'); logLines.value.push(ts + '  ' + msg); if (logLines.value.length > 60) logLines.value.shift(); }
+let timerId = null;
+function startTimer() { stopTimer(); elapsed.value = 0; timerId = setInterval(() => { elapsed.value += 1; }, 1000); }
+function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
+const elapsedText = computed(() => { const m = Math.floor(elapsed.value / 60); const s = elapsed.value % 60; return m + '分' + String(s).padStart(2, '0') + '秒'; });
 const stage = ref('');
 const error = ref('');
 const result = ref(null);
@@ -218,6 +230,16 @@ watch(model, (m) => {
   if (hit) index.value = hit.path;
 });
 
+function openOutputDir() { window.api.openOutput(); }
+
+function copyPath() { if (result.value) navigator.clipboard.writeText(result.value.path); }
+
+async function replay(h) {
+  result.value = { path: h.path };
+  const r = await window.api.readAudio({ path: h.path });
+  if (r.ok) { resultUrl.value = 'data:audio/wav;base64,' + r.base64; if (audioEl.value) { audioEl.value.src = resultUrl.value; audioEl.value.play().catch(() => {}); } }
+}
+
 async function pickAudio() {
   try {
     const r = await window.api.pickAudio();
@@ -239,6 +261,11 @@ async function convert() {
   error.value = '';
   result.value = null;
   running.value = true;
+  elapsed.value = 0;
+  logLines.value = [];
+  resultUrl.value = '';
+  pushLog('开始：' + String(inputFile.value).replace(/^.*[\\\/]/, ''));
+  startTimer();
   stage.value = 'separating';
   try {
     const res = await window.api.rvcConvert({
@@ -246,16 +273,24 @@ async function convert() {
       model: model.value,
       index: index.value,
       indexRate: Number(indexRate.value),
+  protect: Number(protect.value),
+  balance: Number(balance.value),
+  autoMix: !!autoMix.value,
       pitch: Number(pitch.value) || 0,
       separate: separate.value
     });
     if (!res.ok) { error.value = res.error; return; }
     result.value = res;
+    convertHistory.value.unshift({ time: new Date().toTimeString().slice(0,5), name: String(res.path || '').replace(/^.*[\\\/]/, ''), path: res.path, voice: '完成' });
+    if (convertHistory.value.length > 20) convertHistory.value.pop();
+    pushLog('完成：' + String(res.path || '').replace(/^.*[\\\/]/, ''));
     await play();
   } catch (e) {
+    pushLog('失败：' + String(e.message || e));
     error.value = String(e.message || e);
   } finally {
     running.value = false;
+    stopTimer();
   }
 }
 
@@ -265,7 +300,8 @@ async function play() {
   if (!r.ok) { error.value = r.error; return; }
   await new Promise((res) => setTimeout(res, 30));
   if (audioEl.value) {
-    audioEl.value.src = 'data:audio/wav;base64,' + r.base64;
+    resultUrl.value = 'data:audio/wav;base64,' + r.base64;
+    if (audioEl.value) audioEl.value.src = resultUrl.value;
     audioEl.value.play().catch(() => {});
   }
 }
@@ -321,44 +357,87 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
         </template>
       </section>
 
-      <section v-if="result" class="card">
+      <section class="card">
+        <div class="editor-head"><span>说明</span></div>
+        <ul class="tips">
+          <li>先用 UVR5 把歌分离成人声和伴奏（CPU，约 1~3 分钟/首；带伴奏的歌勾上「自动分离」即可）</li>
+          <li>再用 RVC 把人声换成你训练的音色（GPU，约 15 秒/首）</li>
+          <li>最后按 -16 LUFS 混音导出，结果在输出目录，文件名带时间戳</li>
+          <li>转换期间会暂停语音合成服务以释放显存，结束后自动恢复</li>
+          <li>检索率越高越像本人、也越容易带出素材里的混响；卡音/破音就把「保护」调到 0.4~0.5</li>
+        </ul>
+      </section>
+
+      <section class="card">
         <div class="editor-head">
           <span>转换结果</span>
-          <span class="head-actions">
+          <b class="mono" v-if="running">{{ stageLabel[stage] || '处理中…' }} · 已用 {{ elapsedText }}</b>
+          <span class="head-actions" v-else-if="result">
             <button class="mini" @click="play">再播一次</button>
-            <button class="mini" @click="openOutput">打开目录</button>
+            <button class="mini" @click="openOutputDir">打开目录</button>
           </span>
-        </div>
-        <audio ref="audioEl" controls style="width:100%;height:34px"></audio>
-        <div class="path-row">
-          <span class="mono path">{{ result.path }}</span>
+          <span class="muted" v-else>等待生成</span>
         </div>
 
-        <div v-if="score" class="score" :class="score.grade">
-          <div class="score-head">
-            <b>这首歌和音色的匹配度：{{ score.label }}</b>
-            <span class="score-num mono">{{ (score.corr * 100).toFixed(0) }}%</span>
+        <template v-if="running">
+          <div class="bar"><i class="active"></i></div>
+          <div class="run-log">
+            <div v-for="(line, i) in logLines" :key="i" class="run-log-line">{{ line }}</div>
           </div>
-          <div class="score-grid">
-            <span>音高跟随 <b class="mono">{{ (score.corr * 100).toFixed(0) }}%</b></span>
-            <span>音准偏差 <b class="mono">{{ score.cents }} 音分</b></span>
-            <span>八度跳变 <b class="mono">{{ score.octave }}%</b></span>
-            <span>原唱发声 <b class="mono">{{ score.voiced }}%</b></span>
+          <div class="muted run-tip">分离人声约 1~3 分钟；换音色约 15 秒；混音约 5 秒。别关窗口。</div>
+        </template>
+
+        <template v-else-if="result">
+          <audio ref="audioEl" :src="resultUrl" controls style="width:100%;height:34px"></audio>
+          <div class="path-row">
+            <span class="mono path">{{ result.path }}</span>
+            <button class="mini" @click="copyPath">复制路径</button>
           </div>
-          <p class="score-tip">{{ score.tip }}</p>
+
+          <div v-if="score" class="score" :class="score.grade">
+            <div class="score-head">
+              <b>这首歌和音色的匹配度：{{ score.label }}</b>
+              <span class="score-num mono">{{ (score.corr * 100).toFixed(0) }}%</span>
+            </div>
+            <div class="score-grid">
+              <span>音高跟随 <b class="mono">{{ (score.corr * 100).toFixed(0) }}%</b></span>
+              <span>音准偏差 <b class="mono">{{ score.cents }} 音分</b></span>
+              <span>八度跳变 <b class="mono">{{ score.octave }}%</b></span>
+              <span>原唱发声 <b class="mono">{{ score.voiced }}%</b></span>
+            </div>
+            <p class="score-tip">{{ score.tip }}</p>
+          </div>
+        </template>
+
+        <div v-else class="empty">
+          <b>还没有生成结果</b>
+          选好歌、调好参数，点右侧「开始转换」；成品会写进输出目录，并在这里试听。
         </div>
       </section>
 
       <div v-if="error" class="alert">{{ error }}</div>
 
       <section class="card">
-        <div class="editor-head"><span>说明</span></div>
-        <ul class="tips">
-          <li>先用 UVR5 把歌分离成人声和伴奏（CPU 处理，约 1~3 分钟/首）</li>
-          <li>再用 RVC 把人声换成你训练的音色（GPU，约 15 秒/首）</li>
-          <li>最后按 -16 LUFS 混音导出，结果在输出目录</li>
-          <li>转换期间会暂停语音合成服务以释放显存，结束后自动恢复</li>
-        </ul>
+        <div class="editor-head"><span>本次转换</span></div>
+        <div class="hist-list">
+          <button v-for="h in convertHistory" :key="h.path" class="hist" @click="replay(h)">
+            <span class="hist-time mono">{{ h.time }}</span>
+            <span class="hist-text">{{ h.name }}</span>
+            <span class="hist-voice">{{ h.voice || '完成' }}</span>
+          </button>
+          <div v-if="!convertHistory.length" class="empty">本次启动还没有转换记录，转换完成的歌会按时间列在这里。</div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="editor-head"><span>输出</span></div>
+        <div class="empty">
+          <b>文件写到哪里</b>
+          翻唱成品写进输出目录，文件名带时间戳，格式 WAV（44.1k / 立体声，-16 LUFS 归一）。
+        </div>
+        <div style="margin: 0 12px 12px">
+          <button class="mini" @click="openOutputDir">打开输出目录</button>
+        </div>
       </section>
     </div>
 
@@ -394,6 +473,13 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
         <div class="field">
           <div class="field-label"><span>检索率</span><b class="mono">{{ Number(indexRate).toFixed(2) }}</b></div>
           <Slider v-model="indexRate" :min="0" :max="1" :step="0.05" />
+          <div class="muted" style="font-size: 11px; margin-top: 4px">越高越像本人，也越容易带出素材里的混响杂音</div>
+        </div>
+
+        <div class="field">
+          <div class="field-label"><span>保护（气声/齿音）</span><b class="mono">{{ Number(protect).toFixed(2) }}</b></div>
+          <Slider v-model="protect" :min="0" :max="0.7" :step="0.05" />
+          <div class="muted" style="font-size: 11px; margin-top: 4px">卡音、破音时调高（0.4~0.5），发闷时调低</div>
         </div>
 
         <div class="inspector-sep"></div>
@@ -407,6 +493,19 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           <Slider v-model="pitch" :min="-12" :max="12" :step="1" />
         </div>
 
+        <div class="field">
+          <div class="field-label">
+            <span>人声 / 伴奏</span>
+            <b class="mono">{{ balance < 50 ? '偏伴奏' : (balance > 50 ? '偏人声' : '均衡') }} {{ balance }}</b>
+          </div>
+          <Slider v-model="balance" :min="0" :max="100" :step="5" />
+          <div class="muted" style="font-size: 11px; margin-top: 4px">伴奏盖住人声就往右拉；人声太突出、伴奏听不清就往左</div>
+          <label class="muted" style="display: flex; align-items: center; gap: 6px; font-size: 11px; margin-top: 6px">
+            <input type="checkbox" v-model="autoMix" />
+            自动融合（先测两轨响度再配平，推荐开）
+          </label>
+        </div>
+
         <div class="inspector-actions">
           <button class="primary" :disabled="running || !inputFile" @click="convert">
             {{ running ? (stageLabel[stage] || '处理中…') : '开始转换' }}
@@ -415,7 +514,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           <span class="muted hint" v-if="running">首次运行要加载模型，约 10~60 秒</span>
           <span class="hint-text" v-else-if="hintText">{{ hintText }}</span>
         </div>
-      </section>
+</section>
     </aside>
   </div>
 </template>
@@ -491,6 +590,11 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
 
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
 
+.run-log { max-height: 190px; overflow-y: auto; font-family: var(--mono, monospace); font-size: 11.5px; line-height: 1.75; color: var(--text-soft); }
+.run-log-line { white-space: pre-wrap; }
+.run-status { margin-top: 10px; }
+.run-line { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-soft); margin-bottom: 4px; }
+.run-tip { font-size: 11px; margin-top: 4px; }
 .bar { height: 3px; border-radius: 2px; background: var(--line-soft); overflow: hidden; margin: 6px 0 12px; }
 
 .bar i { display: block; height: 100%; width: 0; background: var(--accent); }

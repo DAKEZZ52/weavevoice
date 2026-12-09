@@ -93,9 +93,9 @@ const MODES = [
   { id: 'settings', label: '设置', icon: ICON.settings }
 ];
 
-// 没装 RVC 时隐藏「翻唱」，避免点进去只看到报错
+// 「翻唱」始终显示：没装 RVC 时页内会给出安装入口（避免用户找不到功能）
 const rvcReady = ref(true);
-const visibleModes = computed(() => MODES.filter((m) => !m.needsRvc || rvcReady.value));
+const visibleModes = computed(() => MODES);
 
 const PAGE = {
   single: ['单句合成', '输入一段话，用当前音色读出来'],

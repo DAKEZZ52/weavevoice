@@ -2842,7 +2842,12 @@ ipcMain.handle('patch:apply', async (_e, info) => {
     return { ok: false, error: err.message };
   }
 });
-const RVC_BUNDLE_URL = process.env.GSO_RVC_BUNDLE || 'https://github.com/DAKEZZ52/weavevoice/releases/download/weavevoice-v1.0.0/rvc-lite.zip';
+const RVC_BUNDLE_MIRRORS = [
+  'http://47.116.205.108/rvc-lite.zip',
+  'https://github.com/DAKEZZ52/weavevoice/releases/download/weavevoice-v1.0.0/rvc-lite.zip',
+  'https://gh-proxy.com/https://github.com/DAKEZZ52/weavevoice/releases/download/weavevoice-v1.0.0/rvc-lite.zip'
+];
+const RVC_BUNDLE_URL = process.env.GSO_RVC_BUNDLE || RVC_BUNDLE_MIRRORS[0];
 
 function httpsDownload(url, dest, onProgress) {
   return new Promise((resolve, reject) => {
@@ -2933,7 +2938,7 @@ ipcMain.handle('rvc:install', async (_e, opts) => {
     if (!zip) {
       zip = path.join(app.getPath('temp'), 'rvc-lite.zip');
       say('download', { percent: 0 });
-      const mirrors = [url, 'https://gh-proxy.com/' + url];
+      const mirrors = process.env.GSO_RVC_BUNDLE ? [process.env.GSO_RVC_BUNDLE] : RVC_BUNDLE_MIRRORS;
       let lastErr = null;
       for (const u of mirrors) {
         try {
@@ -3237,12 +3242,12 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     const env2 = Object.assign({}, process.env, {
       PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
       RVC_CUDA_GRAPH: '0',
-      PYTHONPATH: root + ';' + path.join(payload, 'runtime', 'Lib', 'site-packages') + (rvcLocal ? ';' + path.join(root, '.pylibs') : '')
+      PYTHONPATH: rvcLocal ? root + ';' + path.join(root, '.pylibs') : root
     });
     send2('converting');
     log('翻唱：开始转换 ' + path.basename(vocal));
     const proc = spawn(rvcPy, ['-u', '-m', 'infer.cli', '--model', String(opts.model),
-      '--input', vocal, '--output', conv, '--f0-method', 'rmvpe',
+      '--input', vocal, '--output', conv, '--f0-method', 'rmvpe', '--protect', String(Number(opts.protect) || 0.33),
       '--pitch', String(Number(opts.pitch) || 0), '--format', 'wav', '--overwrite'].concat(idxArg),
       { cwd: root, env: env2, windowsHide: true });
     rvcProc = proc;
@@ -3259,7 +3264,38 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     let outFile = conv;
     if (inst) {
       outFile = path.join(outDir, `翻唱_${baseName}_${stamp}.wav`);
-      const filt = '[0:a]volume=1.0[v];[1:a]volume=0.85[i];[v][i]amix=inputs=2:duration=shortest:dropout_transition=2,loudnorm=I=-16:TP=-1.5:LRA=11';
+      // 人声 / 伴奏平衡：balance 0..100（越大越偏人声），默认 60 偏人声
+      // 自动融合：先测两条轨的响度，把伴奏配到人声下方固定分贝，再用 balance 当"人声优先度"微调
+      const bal = Math.max(0, Math.min(100, Number(opts.balance) >= 0 ? Number(opts.balance) : 60)) / 100;
+      const lufsOf = async (file) => {
+        try {
+          const r = await runProc(ff, ["-hide_banner", "-nostats", "-i", file, "-af", "ebur128=peak=true", "-f", "null", "-"], {});
+          const txt = (r.out || "") + (r.err || "");
+          const hits = [...txt.matchAll(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/g)].map((m) => Number(m[1]));
+          return hits.length ? hits[hits.length - 1] : null;
+        } catch (_) { return null; }
+      };
+      let vocalGain = (0.9 + bal * 0.8).toFixed(3);
+      let instGain = (1.30 - bal * 0.75).toFixed(3);
+      let fused = false;
+      if (opts.autoMix !== false) {
+        const lv = await lufsOf(conv);
+        const li = await lufsOf(inst);
+        if (lv !== null && li !== null) {
+          // balance 0 → 人声与伴奏同响度；balance 100 → 人声高 8 dB
+          const offset = -2 + bal * 10;
+          const delta = (li + offset) - lv;   // 要让伴奏落到人声下方 offset，需给伴奏的增益
+          const gv = 1.0;
+          const gi = Math.pow(10, Math.max(-14, Math.min(14, delta)) / 20);
+          vocalGain = gv.toFixed(3);
+          instGain = gi.toFixed(3);
+          fused = true;
+          log("翻唱：自动融合 人声 " + lv.toFixed(1) + " LUFS / 伴奏 " + li.toFixed(1) + " LUFS → 伴奏增益 x" + instGain + "（目标人声高 " + offset.toFixed(1) + " dB）");
+        }
+      }
+      if (!fused) log("翻唱：混音平衡 vocal=" + vocalGain + " inst=" + instGain);
+      const filt = `[0:a]adeclick=w=55:o=90,volume=${vocalGain},aresample=48000[v];[1:a]volume=${instGain},aresample=48000[i];[v][i]amix=inputs=2:normalize=0:duration=shortest:dropout_transition=2,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.97`;
+log('翻唱：混音平衡 vocal=' + vocalGain + ' inst=' + instGain);
       const m = await runProc(ff, ['-y', '-v', 'error', '-i', conv, '-i', inst, '-filter_complex', filt, '-ar', '44100', '-ac', '2', outFile], {});
       if (m.code !== 0) throw new Error('混音失败');
     } else {
