@@ -2763,10 +2763,15 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     } else {
       idxArg.push('--index-rate', '0');
     }
+    // 程序自装的 RVC 用的是 payload 里的 python（依赖在 payload\runtime\Lib\site-packages）
+    // 本地 .venv 版的 RVC 依赖在 venv 内部，只需要把 RVC 根目录加进来
+    const rvcPyPath = rvcLocal
+      ? [root, py.useBase ? py.site : '', path.join(root, '.pylibs')].filter(Boolean).join(';')
+      : root;
     const env2 = Object.assign({}, process.env, {
       PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
       RVC_CUDA_GRAPH: '0',
-      PYTHONPATH: rvcLocal ? root + ';' + path.join(root, '.pylibs') : root
+      PYTHONPATH: rvcPyPath
     });
     send2('converting');
     coverLog('阶段：转换音色 开始 → ' + path.basename(conv));
