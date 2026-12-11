@@ -1,332 +1,298 @@
 <script setup>
+import { onMounted, onUnmounted, ref } from 'vue';
 import Slider from '../components/Slider.vue';
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 
-const emit = defineEmits(['refresh']);
-
-const dir = ref('');
-const fileCount = ref(0);
-const expName = ref('myvoice');
-const voiceRole = ref('read');
-const s2Epochs = ref(8);
-const s1Epochs = ref(30);
-const batch = ref(2);
-const prefilled = ref(null);
-
-
-// 用途切换时联动默认轮数（只改还没手动调过的）
-const ROLE_PRESETS = { read: { s2: 8, s1: 30 }, sing: { s2: 10, s1: 40 } };
-watch(voiceRole, (now, prev) => {
-  const p = ROLE_PRESETS[prev] || ROLE_PRESETS.read;
-  const n = ROLE_PRESETS[now] || ROLE_PRESETS.read;
-  if (Number(s2Epochs.value) === p.s2) s2Epochs.value = n.s2;
-  if (Number(s1Epochs.value) === p.s1) s1Epochs.value = n.s1;
-});
-
-const phase = ref('idle'); // idle|preparing|prepared|training|done|failed
-const separate = ref(false);
-const incremental = ref(false);
-const resume = ref(false);
+const support = ref({ ok: false, hasTrain: false, error: '' });
+const exps = ref([]);
 const resumeExp = ref('');
-const steps = ref([
-  { key: 'separate', label: '人声分离', status: 'idle', detail: '' },
-  { key: 'slice', label: '切片', status: 'idle', detail: '' },
-  { key: 'asr', label: '语音识别打标', status: 'idle', detail: '' },
-  { key: 'text', label: '文本与 BERT 特征', status: 'idle', detail: '' },
-  { key: 'hubert', label: 'HuBERT 特征', status: 'idle', detail: '' },
-  { key: 'sv', label: '声纹特征', status: 'idle', detail: '' },
-  { key: 'semantic', label: '语义 token', status: 'idle', detail: '' },
-  { key: 'sovits', label: 'SoVITS 微调', status: 'idle', detail: '' },
-  { key: 'gpt', label: 'GPT 微调', status: 'idle', detail: '' }
-]);
-const log = ref([]);
-const showLog = ref(false);
-const error = ref('');
-const epochInfo = ref({ stage: '', epoch: 0, total: 0 });
-const summary = ref(null);
-
-const busy = computed(() => phase.value === 'preparing' || phase.value === 'training');
-const visibleSteps = computed(() => steps.value.filter((s) => s.key !== 'separate' || separate.value));
-const canPrepare = computed(() => !!dir.value && !busy.value && !!expName.value.trim());
-const canTrain = computed(() => phase.value === 'prepared' || phase.value === 'done');
-
-function setStep(p) {
-  const s = steps.value.find((x) => x.key === p.step);
-  if (!s) return;
-  s.status = p.status;
-  if (p.detail) s.detail = p.detail;
-}
-
-onMounted(() => {
+const inputDir = ref('');
+const name = ref('');
+const sr = ref(48000);
+const epochs = ref(120);
+const batch = ref(3);
+const threads = ref(6);
+const running = ref(false);
+const stage = ref('');
+const percent = ref(0);
+const elapsed = ref(0);
+const logs = ref([]);
+const result = ref(null);
+const previewing = ref(false);
+const installing = ref(false);
+async function installTrainEnv() {
+  installing.value = true;
   try {
-    const raw = localStorage.getItem('vv-train-prefill');
-    if (!raw) return;
-    const p = JSON.parse(raw);
-    if (p.s2Epochs) s2Epochs.value = Math.min(30, Math.max(4, Number(p.s2Epochs)));
-    if (p.s1Epochs) s1Epochs.value = Math.min(60, Math.max(5, Number(p.s1Epochs)));
-    if (p.batch) batch.value = Math.min(8, Math.max(1, Number(p.batch)));
-    if (p.voiceRole === 'sing' || p.voiceRole === 'read') voiceRole.value = p.voiceRole;
-    prefilled.value = p.from || true;
-    localStorage.removeItem('vv-train-prefill');
-  } catch (_) {}
-});
-onMounted(async () => {
-  window.api.on('train:step', setStep);
-  window.api.on('train:log', (l) => {
-    log.value.push(l);
-    if (log.value.length > 400) log.value.splice(0, 100);
-  });
-  window.api.on('train:epoch', (e) => { epochInfo.value = e; });
+    const r = await window.api.rvcInstall({});
+    if (r && r.ok) { support.value = await window.api.rvcTrainSupport(); }
+    else if (r && !r.canceled) error.value = r.error || '安装失败';
+  } catch (e) { error.value = String(e.message || e); }
+  finally { installing.value = false; }
+}
+const previewUrl = ref('');
+const previewPath = ref('');
+const error = ref('');
+let timerId = null;
+let offs = [];
 
-  // 自动化测试/调试：允许通过环境变量预置素材目录
-  const st = await window.api.state();
-  if (st && st.testTrainDir) {
-    const r = await window.api.trainInspect({ dir: st.testTrainDir });
-    if (r.ok) {
-      dir.value = r.dir;
-      fileCount.value = r.count;
-      expName.value = 'selftest_voice';
-    }
-  }
-});
-
-onUnmounted(() => {});
+const stageLabel = {
+  slice: '① 切分素材',
+  f0: '② 提音高',
+  feature: '③ 提特征',
+  train: '④ 训练中',
+  index: '⑤ 生成索引',
+  done: '完成'
+};
+const elapsedText = () => {
+  const m = Math.floor(elapsed.value / 60);
+  const s = elapsed.value % 60;
+  return m + '分' + String(s).padStart(2, '0') + '秒';
+};
 
 async function pickDir() {
-  const res = await window.api.pickTrainDir();
-  if (!res.ok) { if (res.error) error.value = res.error; return; }
-  dir.value = res.dir;
-  fileCount.value = res.count;
-  const guess = res.dir.split(/[\\/]/).filter(Boolean).pop();
-  if (guess) expName.value = guess.replace(/[^\w\u4e00-\u9fa5]/g, '_').slice(0, 24);
-  phase.value = 'idle';
-  error.value = '';
+  const r = await window.api.pickTrainDir();
+  if (r && r.dir) inputDir.value = r.dir;
 }
 
-async function prepare() {
-  if (!canPrepare.value) return;
+async function start() {
+  if (running.value) return;
   error.value = '';
-  summary.value = null;
-  phase.value = 'preparing';
-  steps.value.forEach((s) => { s.status = 'idle'; s.detail = ''; });
-  const res = await window.api.trainPrepare({
-    inputDir: dir.value,
-    expName: expName.value.trim(),
-    s2Epochs: Number(s2Epochs.value),
-    s1Epochs: Number(s1Epochs.value),
-    batch: Number(batch.value),
-    role: voiceRole.value,
-    separate: separate.value,
-    incremental: incremental.value
-  });
-  if (!res.ok) {
-    phase.value = 'failed';
-    error.value = res.error || '处理失败';
-    return;
+  result.value = null;
+  logs.value = [];
+  percent.value = 0;
+  stage.value = 'slice';
+  running.value = true;
+  elapsed.value = 0;
+  timerId = setInterval(() => { elapsed.value += 1; }, 1000);
+  try {
+    const r = await window.api.rvcTrainStart({
+      inputDir: inputDir.value,
+      name: name.value,
+      sr: sr.value,
+      epochs: Number(epochs.value),
+      batch: Number(batch.value),
+      threads: Number(threads.value),
+      resume: !!resumeExp.value
+    });
+    if (!r.ok) { error.value = r.error || '训练失败'; }
+    else { result.value = r; stage.value = 'done'; percent.value = 100; }
+  } catch (e) {
+    error.value = String(e.message || e);
+  } finally {
+    running.value = false;
+    if (timerId) { clearInterval(timerId); timerId = null; }
   }
-  phase.value = 'prepared';
-  summary.value = res;
-  emit('refresh');
 }
 
-async function startTrain() {
-  if (!canTrain.value) return;
+async function previewSong() {
+  const nm = (resumeExp.value || name.value || '').trim();
+  if (!nm) { error.value = '先选一个训练过的音色'; return; }
+  previewing.value = true;
   error.value = '';
-  phase.value = 'training';
-  const res = await window.api.trainStart({
-    expName: expName.value.trim(),
-    s2Epochs: Number(s2Epochs.value),
-    s1Epochs: Number(s1Epochs.value),
-    batch: Number(batch.value),
-    resume: resume.value,
-    resumeExp: resumeExp.value.trim() || expName.value.trim()
-  });
-  if (!res.ok) {
-    phase.value = 'failed';
-    error.value = res.error || '训练失败';
-    return;
-  }
-  phase.value = 'done';
-  try { await window.api.setVoiceRole({ name: expName.value.trim().toLowerCase(), role: voiceRole.value }); } catch (_) {}
-  emit('refresh');
+  try {
+    const r = await window.api.rvcTrainPreview({ name: nm });
+    if (!r || !r.ok) { error.value = (r && r.error) || '试唱失败'; return; }
+    previewPath.value = r.path;
+    const a = await window.api.readAudio({ path: r.path });
+    if (a && a.ok) previewUrl.value = 'data:audio/wav;base64,' + a.base64;
+  } catch (e) { error.value = String(e.message || e); }
+  finally { previewing.value = false; }
 }
 
-async function cancel() {
-  await window.api.trainCancel();
-  phase.value = 'failed';
-  error.value = '已取消';
-}
+async function cancel() { await window.api.rvcTrainCancel(); }
 
-function statusText(s) {
-  return ({ idle: '待执行', running: '进行中', done: '完成', failed: '失败' })[s] || s;
-}
+onMounted(async () => {
+  support.value = await window.api.rvcTrainSupport();
+  try { const l = await window.api.rvcTrainList(); if (l && l.ok) exps.value = l.exps || []; } catch (_) {}
+  if (support.value && support.value.has48k === false && support.value.has40k) sr.value = 40000;
+  offs.push(window.api.on('rvctrain:log', (l) => {
+    logs.value.push(l);
+    if (logs.value.length > 300) logs.value.splice(0, 100);
+  }));
+  offs.push(window.api.on('rvctrain:progress', (p) => {
+    if (p.stage) stage.value = p.stage;
+    if (typeof p.percent === 'number') percent.value = p.percent;
+  }));
+});
+
+onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (timerId) clearInterval(timerId); });
 </script>
 
 <template>
-  <div class="train split">
-    <div class="split-main">
-      <section class="card">
-        <div class="editor-head"><span>训练素材</span><span class="muted mono">{{ fileCount ? fileCount + ' 个文件' : '' }}</span></div>
-        <div class="pick-row">
-          <button class="primary" @click="pickDir">选择素材文件夹</button>
-          <span class="mono dir">{{ dir || '未选择（建议 5~30 分钟同一人的干净录音）' }}</span>
-        </div>
-        <p class="hint">
-          <label class="sep-line">
-            <input type="checkbox" v-model="separate" :disabled="busy" />
-            先分离人声（素材带伴奏 / 整首歌时勾上，CPU 处理约 1~3 分钟/首）
-          </label>
-        </p>
-        <p class="hint">
-          <label class="sep-line">
-            <input type="checkbox" v-model="incremental" :disabled="busy" />
-            增量处理（已处理过的素材跳过，只算新增的歌；特征仍会全量重算）
-          </label>
-        </p>
-        <p class="hint">
-          支持 wav / mp3 / flac / m4a。程序会自动切片（3~10 秒）、识别文字打标、提取特征；
-          素材越多样（不同句子、不同语气），训出来的音色越不容易「哑」。
-        </p>
-      </section>
+  <div class="daw">
+    <!-- 左：素材 -->
+    <aside class="lib">
+      <div class="lib-title">训练素材</div>
+      <div class="lib-sec">
+        <button class="btn primary wide" @click="pickDir">选择素材文件夹</button>
+        <div class="lib-file mono" :title="inputDir">{{ inputDir || '未选择' }}</div>
+        <div class="muted small">建议 10~40 分钟干净人声（分离过伴奏的 wav）</div>
+      </div>
 
-      <section class="card">
-        <div class="editor-head">
-          <span>流程</span>
-          <span class="muted mono" v-if="epochInfo.stage">
-            {{ epochInfo.stage === 'sovits' ? 'SoVITS' : 'GPT' }} {{ epochInfo.epoch }} / {{ epochInfo.total }}
-          </span>
-        </div>
-        <div class="steps">
-          <div v-for="(s, i) in visibleSteps" :key="s.key" class="step" :class="s.status">
-            <span class="idx mono">{{ String(i + 1).padStart(2, '0') }}</span>
-            <span class="label">{{ s.label }}</span>
-            <span class="detail muted">{{ s.detail }}</span>
-            <span class="state">{{ statusText(s.status) }}</span>
-          </div>
-        </div>
+      <div class="lib-sec">
+        <div class="lib-label">RVC 训练组件</div>
+        <div class="muted small">{{ support.hasTrain ? '已就绪' : (support.error || '未安装') }}</div>
+      </div>
 
-        <div v-if="phase === 'done'" class="done train-done">
-          训练完成：{{ summary ? summary.slices + ' 段 / ' + summary.seconds + ' 秒素材' : expName }}。
-          去「单句合成」页左侧点一下音色，就能选到 <b>{{ expName }}</b> 试听。
-        </div>
-        <pre v-if="showLog" class="log mono">{{ log.join('\n') }}</pre>
-      </section>
-    </div>
-
-    <aside class="split-side">
-      <section class="inspector">
-        <div class="inspector-head">训练参数</div>
-
-        <div class="field">
-          <div class="field-label"><span>实验名</span></div>
-          <input v-model="expName" type="text" class="mono" :disabled="busy" />
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>用途</span></div>
-          <select v-model="voiceRole" :disabled="busy">
-            <option value="read">朗读有声书（念文章）</option>
-            <option value="sing">唱歌（翻唱 / 演唱）</option>
-          </select>
-        </div>
-        <div class="hint muted" v-if="voiceRole === 'sing'">唱歌：切片 5~15 秒、静音 −30dB，S1 默认 40 轮</div>
-        <div class="hint muted" v-else>朗读有声书：切片 3~10 秒、静音 −34dB，S1 默认 30 轮</div>
-
-        <div class="inspector-sep"></div>
-
-        <div class="field">
-          <div class="field-label"><span>SoVITS 轮数</span><b class="mono">{{ s2Epochs }}</b></div>
-          <Slider v-model="s2Epochs" :min="4" :max="30" :step="1" :disabled="busy" />
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>GPT 轮数</span><b class="mono">{{ s1Epochs }}</b></div>
-          <Slider v-model="s1Epochs" :min="5" :max="60" :step="1" :disabled="busy" />
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>batch</span><b class="mono">{{ batch }}</b></div>
-          <Slider v-model="batch" :min="1" :max="8" :step="1" :disabled="busy" />
-          <span class="muted" style="font-size:11px">6GB 显存建议 1~2</span>
-        </div>
-
-        <div class="inspector-sep"></div>
-
-        <div class="field">
-          <label class="sep-line">
-            <input type="checkbox" v-model="resume" :disabled="busy" />
-            从已有权重续训（加歌后不用从头练）
-          </label>
-          <input
-            v-if="resume"
-            v-model="resumeExp"
-            type="text"
-            class="mono"
-            :placeholder="expName || '音色名（默认同实验名）'"
-            :disabled="busy"
-          />
-          <span class="muted" style="font-size:11px">
-            续训会把训练起点换成本音色上次的权重，只需 20~30 轮就能收敛；勾了但没训过会提示
-          </span>
-        </div>
-
-        <div class="inspector-actions">
-          <button class="primary" :disabled="!canPrepare" @click="prepare">
-            {{ phase === 'preparing' ? '处理中…' : '开始处理' }}
+      <div class="lib-sec grow">
+        <div class="lib-label">最近训练 <span class="muted">{{ exps.length }}</span></div>
+        <div class="lib-list">
+          <button v-for="x in exps" :key="x.name" class="exp-item" :class="{ on: resumeExp === x.name }"
+            :title="'点击选择「' + x.name + '」续训'"
+            @click="resumeExp = (resumeExp === x.name ? '' : x.name); name = x.name">
+            <span class="exp-radio" :class="{ on: resumeExp === x.name }"></span>
+            <span class="exp-name ellipsis">{{ x.name }}</span>
+            <span class="exp-tag" :class="{ on: resumeExp === x.name }">{{ resumeExp === x.name ? '续训' : (x.ckptCount + ' 档') }}</span>
           </button>
-          <button :disabled="!canTrain || busy" @click="startTrain">
-            {{ phase === 'training' ? '训练中…' : '开始训练' }}
-          </button>
-          <button class="mini" :disabled="!busy" @click="cancel">取消</button>
-          <button class="mini" @click="showLog = !showLog">{{ showLog ? '收起日志' : '查看日志' }}</button>
+          <div v-if="!exps.length" class="muted small">还没有训练记录</div>
         </div>
+        <div class="muted small" v-if="resumeExp">已选「{{ resumeExp }}」→ 将从它的最新检查点续训（跳过切分与特征）</div>
+      </div>
 
-        <div v-if="error" class="alert" style="margin-top:12px">{{ error }}</div>
+      <div class="lib-sec" v-if="result">
+        <div class="lib-label">产出</div>
+        <div class="lib-file mono" style="word-break: break-all">{{ result.model }}</div>
+        <div class="lib-file mono" v-if="result.index" style="word-break: break-all">{{ result.index }}</div>
+      </div>
+    </aside>
+
+    <!-- 中：进度 -->
+    <main class="stage">
+      <div class="stage-head">
+        <div class="stage-title">训练</div>
+        <div class="stage-sub mono ellipsis">{{ name || '未命名音色' }} · {{ sr === 48000 ? '48k' : '40k' }} · {{ epochs }} 轮</div>
+        <div class="stage-actions">
+          <button class="btn primary" :disabled="running || !inputDir || !name" @click="start">
+            {{ running ? (stageLabel[stage] || '训练中…') : '开始训练' }}
+          </button>
+          <button class="btn mini" :disabled="!running" @click="cancel">停止</button>
+          <button class="btn mini" :disabled="running || previewing" @click="previewSong">
+            {{ previewing ? '试唱中…' : '快速试唱' }}
+          </button>
+        </div>
+      </div>
+
+      <div class="preview" v-if="previewUrl">
+        <audio :src="previewUrl" controls class="player"></audio>
+        <div class="mono small muted ellipsis" :title="previewPath">{{ previewPath }}</div>
+      </div>
+
+      <div class="progress" v-if="running">
+        <div class="bar"><i class="active"></i></div>
+        <div class="progress-meta">
+          <span>{{ stageLabel[stage] || '处理中…' }}</span>
+          <b class="mono">已用 {{ elapsedText() }}</b>
+        </div>
+      </div>
+
+      <section class="card log-card">
+        <div class="log-head"><span>训练日志</span><span class="muted small" v-if="running">切分/特征约 5~15 分钟，训练按轮数</span></div>
+        <div class="log-body">
+          <div v-for="(l, i) in logs" :key="i">{{ l }}</div>
+          <div v-if="!logs.length" class="muted small">还没有记录。选素材、填音色名、点「开始训练」。</div>
+        </div>
       </section>
+
+      <div class="alert" v-if="error">{{ error }}</div>
+      <div class="alert" v-if="!support.ok">
+        {{ support.error || '当前 RVC 环境不支持训练' }}
+        <button class="btn mini" style="margin-left: 10px" :disabled="installing" @click="installTrainEnv">
+          {{ installing ? '安装中…' : '安装带训练的 RVC（约 658 MB）' }}
+        </button>
+      </div>
+    </main>
+
+    <!-- 右：参数 -->
+    <aside class="insp">
+      <div class="insp-title">训练参数</div>
+
+      <div class="insp-sec">
+        <label class="insp-label">音色名（英文/数字）</label>
+        <input v-model="name" class="sel mono" placeholder="qingge" />
+      </div>
+
+      <div class="insp-sec">
+        <label class="insp-label">采样率</label>
+        <select v-model.number="sr" class="sel">
+          <option :value="48000" :disabled="support.has48k === false">48k（细节多，推荐）{{ support.has48k === false ? ' · 缺底模' : '' }}</option>
+          <option :value="40000" :disabled="support.has40k === false">40k（更快，兼容好）{{ support.has40k === false ? ' · 缺底模' : '' }}</option>
+        </select>
+        <div class="muted small" v-if="support.has40k === false">40k 底模未随包提供，用 48k 即可。</div>
+      </div>
+
+      <div class="insp-sec">
+        <div class="row"><span>训练轮数</span><b class="mono">{{ epochs }}</b></div>
+        <Slider v-model="epochs" :min="20" :max="300" :step="10" />
+
+        <div class="row"><span>批大小（显存）</span><b class="mono">{{ batch }}</b></div>
+        <Slider v-model="batch" :min="1" :max="8" :step="1" />
+        <div class="muted small">6 GB 显存建议 2~3</div>
+
+        <div class="row"><span>并行线程</span><b class="mono">{{ threads }}</b></div>
+        <Slider v-model="threads" :min="2" :max="12" :step="1" />
+      </div>
     </aside>
   </div>
 </template>
 
 <style scoped>
+.daw { display: grid; grid-template-columns: 188px minmax(0, 1fr) 236px; height: 100%; background: var(--bg); }
+.daw > * { min-height: 0; }
+.lib { display: flex; flex-direction: column; gap: 10px; padding: 10px; border-right: 1px solid var(--line); overflow-y: auto; }
+.lib-title, .insp-title { font-size: 12px; letter-spacing: 2px; color: var(--muted); padding: 2px 2px 6px; }
+.lib-sec { display: flex; flex-direction: column; gap: 6px; }
+.lib-sec.grow { flex: 1; min-height: 60px; }
+.lib-label { font-size: 11.5px; color: var(--muted); }
+.lib-file { font-size: 11.5px; color: var(--text-soft); word-break: break-all; line-height: 1.5; }
+.stage { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; overflow-y: auto; }
+.stage-head { display: flex; align-items: center; gap: 10px; }
+.stage-title { font-size: 15px; font-weight: 600; }
+.stage-sub { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); }
+.stage-actions { display: flex; gap: 6px; }
+.progress { display: flex; flex-direction: column; gap: 4px; }
+.progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-soft); }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; }
+.log-card { flex: 1; display: flex; flex-direction: column; min-height: 220px; }
+.log-head { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.log-body { flex: 1; overflow-y: auto; font-family: var(--mono, monospace); font-size: 11.5px; line-height: 1.7; color: var(--text-soft); }
+.log-body > div { white-space: pre-wrap; }
+.insp { display: flex; flex-direction: column; border-left: 1px solid var(--line); overflow-y: auto; }
+.insp-title { padding: 12px 12px 8px; }
+.insp-sec { display: flex; flex-direction: column; gap: 5px; padding: 8px 12px; border-top: 1px solid var(--line-soft, var(--line)); }
+.insp-label { font-size: 11.5px; color: var(--muted); }
+.sel { width: 100%; font-size: 12px; padding: 5px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+.row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-soft); margin-top: 4px; }
+.btn { border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 7px; padding: 6px 12px; font-size: 12.5px; cursor: pointer; }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.btn.primary:disabled { opacity: .5; cursor: default; }
+.btn.mini { padding: 4px 9px; font-size: 11.5px; }
+.btn.wide { width: 100%; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.small { font-size: 11px; }
 
-.sep-line { display: flex; align-items: center; gap: 8px; color: var(--text-2); font-size: 12.5px; margin-bottom: 4px; }
-.pick-row { display: flex; align-items: center; gap: 12px; }
+.lib-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; max-height: 190px; }
+.lib-item { display: flex; gap: 6px; align-items: center; text-align: left; padding: 5px 6px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--text-soft); font-size: 12px; cursor: pointer; }
+.lib-item:hover { background: rgba(0,0,0,.045); border-color: var(--line); }
+.lib-item.on { border-color: var(--accent); color: var(--accent); }
+.lib-item .t { color: var(--muted); font-size: 11px; flex: 0 0 auto; }
 
-.dir { font-size: 12.5px; color: var(--muted-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 试唱播放器 */
+.preview { display: flex; flex-direction: column; gap: 4px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--card); }
+.player { width: 100%; height: 34px; }
 
-.grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; }
 
-.grid label { display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; color: var(--muted); }
-
-.grid input { width: 100%; }
-
-.steps { display: flex; flex-direction: column; gap: 0; }
-
-.step { display: flex; align-items: center; gap: 12px; height: 30px; padding: 0 8px; border-radius: 7px; border: 1px solid transparent; border-bottom-color: var(--line-soft); }
-
-.step:last-child { border-bottom-color: transparent; }
-
-.step.running { background: var(--accent-soft); border-color: var(--accent-line); }
-
-.step .idx { width: 20px; font-size: 12px; color: var(--muted-2); }
-
-.step .label { width: 140px; font-size: 12px; color: var(--text); }
-
-.step .detail { flex: 1; font-size: 12.5px; color: var(--muted-2); }
-
-.step .state { font-size: 12px; color: var(--muted-2); }
-
-.step.done .state { color: var(--ok); }
-
-.step.running .state { color: var(--accent); }
-
-.step.failed .state { color: var(--err); }
-
-.actions { display: flex; gap: 8px; margin-top: 12px; }
-
-.actions button { min-width: 132px; }
-
-.done { border: 1px solid var(--accent-line); background: var(--accent-soft); color: var(--text); border-radius: var(--radius); padding: 9px 11px; margin-top: 12px; font-size: 12.5px; }
-
-.log { margin: 12px 0 0; max-height: 220px; overflow: auto; background: var(--inset); border: 1px solid var(--line-soft); border-radius: var(--radius); padding: 10px 12px; font-size: 12px; line-height: 1.7; color: var(--muted-2); white-space: pre-wrap; user-select: text; }
+/* 最近训练：明确的按钮外观 */
+.exp-item {
+  width: 100%; display: flex; align-items: center; gap: 8px;
+  padding: 7px 9px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--card);
+  color: var(--text); font-size: 12px; cursor: pointer; text-align: left;
+  transition: border-color .12s, background .12s;
+}
+.exp-item:hover { border-color: var(--accent-line); background: var(--accent-soft); }
+.exp-item.on { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.exp-radio { width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid var(--muted-2, var(--line)); flex: 0 0 auto; }
+.exp-radio.on { border-color: var(--accent); background: radial-gradient(circle, var(--accent) 0 4px, transparent 4px); }
+.exp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.exp-tag { flex: 0 0 auto; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+.exp-tag.on { border-color: var(--accent); color: var(--accent); background: var(--card); font-weight: 600; }
 </style>

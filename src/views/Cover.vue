@@ -1,5 +1,6 @@
 <script setup>
 import Slider from '../components/Slider.vue';
+import { uiState } from '../store';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 
 const props = defineProps({
@@ -19,6 +20,9 @@ const installText = computed(() => {
   const m = { download: '下载中', extract: '解压中', deps: '安装依赖', done: '安装完成', failed: '安装失败' };
   return m[installStage.value] || (installing.value ? '准备中' : '');
 });
+const dragOver = ref(false);
+const showHistory = ref(false);
+const logOpen = ref(false);
 const inputFile = ref('');
 const fileName = ref('');
 const model = ref('');
@@ -102,12 +106,37 @@ const running = ref(false);
 const elapsed = ref(0);
 const logLines = ref([]);
 const convertHistory = ref([]);
+const queue = ref([]);
+const queueAuto = ref(true);
+function addToQueue() {
+  if (!inputFile.value) { error.value = '先选一首歌'; return; }
+  if (queue.value.some((q) => q.path === inputFile.value)) { error.value = '这首已经在队列里'; return; }
+  queue.value.push({ path: inputFile.value, name: fileName.value || String(inputFile.value).split(/[\\\\/]/).pop() });
+  error.value = '';
+}
+function removeFromQueue(i) { queue.value.splice(i, 1); }
 const resultUrl = ref('');
 function pushLog(msg) { const d = new Date(); const ts = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0') + ':' + String(d.getSeconds()).padStart(2,'0'); logLines.value.push(ts + '  ' + msg); if (logLines.value.length > 60) logLines.value.shift(); }
 let timerId = null;
 function startTimer() { stopTimer(); elapsed.value = 0; timerId = setInterval(() => { elapsed.value += 1; }, 1000); }
 function stopTimer() { if (timerId) { clearInterval(timerId); timerId = null; } }
 const elapsedText = computed(() => { const m = Math.floor(elapsed.value / 60); const s = elapsed.value % 60; return m + '分' + String(s).padStart(2, '0') + '秒'; });
+const STEP_LIST = [
+  { key: 'separating', label: '分离' },
+  { key: 'loading-model', label: '加载' },
+  { key: 'converting', label: '转换' },
+  { key: 'mixing', label: '混音' }
+];
+const stepsVisible = ref(false);
+let stepsTimer = null;
+
+const currentStep = computed(() => {
+  const st = String(stage.value || '');
+  if (st === 'scoring' || st === 'done') return STEP_LIST.length;
+  const i = STEP_LIST.findIndex((s) => s.key === st);
+  return i < 0 ? 0 : i;
+});
+
 const stage = ref('');
 const error = ref('');
 const result = ref(null);
@@ -146,7 +175,27 @@ const stageLabel = {
   done: '完成'
 };
 
+function onKeyDown(e) {
+  const tag = (e.target && e.target.tagName || '').toLowerCase();
+  const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'o') { e.preventDefault(); pickAudio(); return; }
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); if (!running.value) convert(); return; }
+  if (typing) return;
+  if (e.key === ' ') { e.preventDefault(); const a = audioEl.value; if (a) { a.paused ? a.play().catch(() => {}) : a.pause(); } return; }
+  if (e.key === 'Escape' && running.value) { stop(); }
+}
+
+watch([running, stage, elapsed], () => {
+  uiState.running = running.value;
+  if (running.value) { stepsVisible.value = true; if (stepsTimer) { clearTimeout(stepsTimer); stepsTimer = null; } }
+  else if (stepsVisible.value && !stepsTimer) { stepsTimer = setTimeout(() => { stepsVisible.value = false; stepsTimer = null; }, 1500); }
+  uiState.stage = stage.value;
+  uiState.label = (stageLabel[stage.value] || '').replace('…', '');
+  uiState.elapsed = elapsed.value;
+}, { immediate: true });
+
 onMounted(async () => {
+  window.addEventListener('keydown', onKeyDown);
   // 自动化测试用的入口：预先指定歌曲路径
   const hashParams = new URLSearchParams(String(location.hash || '').replace(/^#/, ''));
   const preset = hashParams.get('clip') || '';
@@ -258,7 +307,7 @@ watch(model, (m) => {
   if (hit) index.value = hit.path;
 });
 
-function openOutputDir() { (window.api.openCoverOutput ? window.api.openCoverOutput() : window.api.openOutput()); }
+function openOutputDir() { window.api.openCoverOutput(); }
 function openCoverLog() { window.api.openCoverLog(); }
 
 function copyPath() { if (result.value) navigator.clipboard.writeText(result.value.path); }
@@ -266,7 +315,7 @@ function copyPath() { if (result.value) navigator.clipboard.writeText(result.val
 async function replay(h) {
   result.value = { path: h.path };
   const r = await window.api.readAudio({ path: h.path });
-  if (r.ok) { resultUrl.value = 'data:audio/wav;base64,' + r.base64; if (audioEl.value) { audioEl.value.src = resultUrl.value; audioEl.value.play().catch(() => {}); } }
+  if (r.ok) { resultUrl.value = 'data:audio/wav;base64,' + r.base64; wavePeaks = null; wavePercent.value = 0; if (audioEl.value) { audioEl.value.src = resultUrl.value; audioEl.value.play().catch(() => {}); } setTimeout(() => { drawWave(); }, 120); }
 }
 
 async function pickAudio() {
@@ -274,6 +323,8 @@ async function pickAudio() {
     const r = await window.api.pickAudio();
     if (r && r.ok) {
       inputFile.value = r.path;
+    probeDuration(r.path);
+    probePitch(r.path);
       fileName.value = r.path.split(/[\\/]/).pop();
       error.value = '';
     } else if (r && r.error) {
@@ -284,8 +335,112 @@ async function pickAudio() {
   }
 }
 
+const PRESETS = [
+  { key: 'like', label: '更像本人', indexRate: 0.85, protect: 0.45, balance: 65 },
+  { key: 'clean', label: '更干净', indexRate: 0.3, protect: 0.5, balance: 55 },
+  { key: 'mid', label: '均衡', indexRate: 0.75, protect: 0.4, balance: 60 }
+];
+function applyPreset(p) {
+  indexRate.value = p.indexRate;
+  protect.value = p.protect;
+  balance.value = p.balance;
+}
+
+// 预估耗时（按时长估：分离 ≈0.9×、转换 ≈0.07×、混音 ≈0.02×）
+const mediaDur = ref(0);
+const mediaInfo = ref('');
+const estimateText = computed(() => {
+  const d = mediaDur.value;
+  if (!d) return '';
+  const sec = Math.round(d * 0.99 + 6);
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return '预计 ' + (m ? m + ' 分 ' : '') + s + ' 秒';
+});
+const pitchAdvice = ref(null);
+async function probePitch(path) {
+  pitchAdvice.value = null;
+  if (!path) return;
+  try {
+    const r = await window.api.pitchHint({ path });
+    if (r && r.ok) pitchAdvice.value = r;
+  } catch (_) {}
+}
+function applyPitchAdvice() {
+  if (!pitchAdvice.value) return;
+  pitch.value = pitchAdvice.value.shift || 0;
+}
+
+function probeDuration(path) {
+  mediaDur.value = 0;
+  if (!path) return;
+  try {
+    const a = new Audio();
+    a.preload = 'metadata';
+    a.onloadedmetadata = () => {
+      if (isFinite(a.duration)) {
+        mediaDur.value = a.duration;
+        const m = Math.floor(a.duration / 60);
+        const s = Math.round(a.duration % 60);
+        const ext = String(path || '').split('.').pop().toUpperCase();
+        mediaInfo.value = (m ? m + ' 分 ' : '') + s + ' 秒 · ' + ext;
+      }
+    };
+    a.src = 'file:///' + String(path).replace(/\\/g, '/');
+  } catch (_) {}
+}
+
+function resetParams() {
+  indexRate.value = 0.75;
+  protect.value = 0.4;
+  balance.value = 60;
+  pitch.value = 0;
+  autoMix.value = true;
+  separate.value = true;
+}
+
+// 拖拽选歌
+function onDragOver(e) { e.preventDefault(); dragOver.value = true; }
+function onDragLeave() { dragOver.value = false; }
+function onDrop(e) {
+  e.preventDefault();
+  dragOver.value = false;
+  const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+  if (!f) return;
+  const p = f.path || '';
+  if (!/\.(mp3|wav|m4a|flac|ogg|aac)$/i.test(p || f.name)) { error.value = '只支持音频文件（mp3/wav/m4a/flac）'; return; }
+  inputFile.value = p;
+  fileName.value = f.name;
+  probeDuration(p);
+  probePitch(p);
+  error.value = '';
+}
+
+async function runQueueNext() {
+  if (!queueAuto.value || !queue.value.length || running.value) return;
+  const next = queue.value.shift();
+  if (!next) return;
+  inputFile.value = next.path;
+  fileName.value = next.name;
+  probeDuration(next.path);
+  await new Promise((r) => setTimeout(r, 300));
+  convert();
+}
+
+function friendlyError(msg) {
+  const m = String(msg || '');
+  if (/out of memory|CUDA error/i.test(m)) return '显存不够：先关掉其他占显存的程序（浏览器/游戏），或把 batch 调小、换个短一点的歌';
+  if (/Could not import module|ModuleNotFound/i.test(m)) return 'RVC 环境不完整：请到设置里重新安装带训练的 RVC 包';
+  if (/No such file.*index|index/i.test(m) && /fail/i.test(m)) return '索引文件有问题：重新导入模型（.pth 与 .index 一起）';
+  if (/ffmpeg|ffprobe/i.test(m)) return '音频解码失败：源文件可能损坏，换一个 mp3/wav 试试';
+  if (/输入文件不存在/.test(m)) return '找不到这首歌了：文件可能被移动或删除，重新选一次';
+  return m;
+}
+
 async function convert() {
   if (!inputFile.value) { error.value = '先选一首歌'; return; }
+  if (mediaDur.value && mediaDur.value < 3) { error.value = '这首歌太短了（不足 3 秒），换一首完整的'; return; }
+  if (separate.value === false && !/vocal|干声/i.test(fileName.value || '')) { pushLog('提示：未勾选自动分离，将直接把整首歌当人声处理'); }
   if (!model.value) { error.value = '没有可用模型'; return; }
   error.value = '';
   result.value = null;
@@ -308,19 +463,111 @@ async function convert() {
       pitch: Number(pitch.value) || 0,
       separate: separate.value
     });
-    if (!res.ok) { error.value = res.error; return; }
+    if (!res.ok) { error.value = friendlyError(res.error); return; }
     result.value = res;
     convertHistory.value.unshift({ time: new Date().toTimeString().slice(0,5), name: String(res.path || '').replace(/^.*[\\\/]/, ''), path: res.path, voice: '完成' });
     if (convertHistory.value.length > 20) convertHistory.value.pop();
     pushLog('完成：' + String(res.path || '').replace(/^.*[\\\/]/, ''));
+    if (queue.value.length) setTimeout(() => { runQueueNext(); }, 800);
     await play();
   } catch (e) {
     pushLog('失败：' + String(e.message || e));
-    error.value = String(e.message || e);
+    error.value = friendlyError(e.message || e);
   } finally {
     running.value = false;
     stopTimer();
   }
+}
+
+// ---------- 波形图 ----------
+const waveCanvas = ref(null);
+const wavePercent = ref(0);
+let wavePeaks = null;
+
+async function drawWave() {
+  const cv = waveCanvas.value;
+  if (!cv || !resultUrl.value) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 480;
+  const h = cv.clientHeight || 64;
+  cv.width = Math.floor(w * dpr);
+  cv.height = Math.floor(h * dpr);
+  const ctx = cv.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+
+  if (!wavePeaks) {
+    try {
+      const bin = atob(resultUrl.value.split(',')[1] || '');
+      const buf = new ArrayBuffer(bin.length);
+      const view = new Uint8Array(buf);
+      for (let i = 0; i < bin.length; i += 1) view[i] = bin.charCodeAt(i);
+      const ac = new (window.AudioContext || window.webkitAudioContext)();
+      const audioBuf = await ac.decodeAudioData(buf);
+      const data = audioBuf.getChannelData(0);
+      const buckets = 320;
+      const step = Math.floor(data.length / buckets) || 1;
+      const peaks = new Array(buckets).fill(0);
+      for (let i = 0; i < buckets; i += 1) {
+        let max = 0;
+        const start = i * step;
+        for (let j = 0; j < step; j += 1) {
+          const v = Math.abs(data[start + j] || 0);
+          if (v > max) max = v;
+        }
+        peaks[i] = max;
+      }
+      const top = Math.max(...peaks) || 1;
+      wavePeaks = peaks.map((p) => p / top);
+      ac.close && ac.close();
+    } catch (_) { wavePeaks = null; }
+  }
+
+  const css = getComputedStyle(document.documentElement);
+  const accent = (css.getPropertyValue('--accent') || '#ee7a33').trim();
+  const line = (css.getPropertyValue('--line') || '#d6d6d6').trim();
+  const peaks = wavePeaks || new Array(320).fill(0.35);
+  const n = peaks.length;
+  const barW = Math.max(1, Math.floor(w / n) - 1);
+  const mid = h / 2;
+  // 中线
+  ctx.strokeStyle = line;
+  ctx.globalAlpha = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(0, mid + 0.5);
+  ctx.lineTo(w, mid + 0.5);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = line;
+  for (let i = 0; i < n; i += 1) {
+    const ph = Math.max(2, peaks[i] * (h - 6));
+    ctx.fillRect(i * (w / n), mid - ph / 2, barW, ph);
+  }
+  const played = Math.floor(n * (wavePercent.value / 100));
+  ctx.fillStyle = accent;
+  for (let i = 0; i < played; i += 1) {
+    const ph = Math.max(2, peaks[i] * (h - 6));
+    ctx.fillRect(i * (w / n), mid - ph / 2, barW, ph);
+  }
+}
+
+function onTimeUpdate() {
+  const a = audioEl.value;
+  if (!a || !a.duration) return;
+  wavePercent.value = Math.min(100, (a.currentTime / a.duration) * 100);
+  requestAnimationFrame(drawWave);
+}
+
+function seekWave(e) {
+  const a = audioEl.value;
+  const cv = waveCanvas.value;
+  if (!a || !cv || !a.duration) return;
+  const rect = cv.getBoundingClientRect();
+  const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+  a.currentTime = a.duration * ratio;
+  wavePercent.value = ratio * 100;
+  drawWave();
 }
 
 async function play() {
@@ -330,6 +577,9 @@ async function play() {
   await new Promise((res) => setTimeout(res, 30));
   if (audioEl.value) {
     resultUrl.value = 'data:audio/wav;base64,' + r.base64;
+    wavePeaks = null;
+    wavePercent.value = 0;
+    setTimeout(() => { drawWave(); }, 120);
     if (audioEl.value) audioEl.value.src = resultUrl.value;
     audioEl.value.play().catch(() => {});
   }
@@ -340,314 +590,317 @@ function openOutput() { window.api.openOutput(); }
 function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.root }); }
 </script>
 
+
 <template>
-  <div class="cover split">
-    <div class="split-main">
-      <section class="card">
-        <div class="editor-head">
-          <span>源音频</span>
-          <span class="head-actions">
-            <button class="mini" @click="openRvc">打开 RVC 目录</button>
-            <button class="mini" @click="importModel">导入模型…</button>
-            <button class="mini" @click="refresh">刷新模型</button>
-          </span>
+  <div class="daw" :class="{ 'drag-over': dragOver }" @dragover="onDragOver" @dragleave="onDragLeave" @drop="onDrop">
+    <!-- 左：素材库 -->
+    <aside class="lib">
+      <div class="lib-title">素材</div>
+
+      <div class="lib-sec">
+        <div class="lib-label">歌曲</div>
+        <button class="btn primary wide" @click="pickAudio">选择歌曲</button>
+        <div class="lib-file mono" :title="inputFile">{{ fileName || '未选择' }}</div>
+        <div class="muted small" v-if="mediaInfo">{{ mediaInfo }}</div>
+        <button class="btn mini wide" @click="addToQueue">加入队列</button>
+      </div>
+
+      <div class="lib-sec" v-if="queue.length">
+        <div class="lib-label">队列 <span class="muted">{{ queue.length }}</span></div>
+        <div class="lib-list" style="max-height: 120px">
+          <div v-for="(q, i) in queue" :key="q.path" class="lib-item queue-item">
+            <span class="ellipsis" :title="q.path">{{ q.name }}</span>
+            <button class="q-del" title="移除" @click.stop="removeFromQueue(i)">×</button>
+          </div>
         </div>
+        <label class="chk" style="font-size: 11px"><input type="checkbox" v-model="queueAuto" /> 完成后自动跑下一首</label>
+      </div>
 
-        <div v-if="!info.ok" class="card" style="border-color: var(--line); margin-top: 12px">
-          <div class="editor-head"><span>翻唱需要另外安装 RVC</span></div>
-          <div class="empty" style="margin: 12px">
-            <b>本机没有检测到 RVC 运行环境</b>
-            翻唱和「训练」是两套东西：训练页产出的是 <b>GPT-SoVITS</b> 音色（用于朗读、合成、有声书），
-            翻唱要用 <b>RVC</b> 的模型（<code>.pth</code> + <code>.index</code>）。
-            <br /><br />
-            点下面的按钮，程序会自动下载并安装 RVC 运行环境（约 464 MB，装到本程序目录下，卸载时删掉即可），
-            装完自动配置好路径。<b>模型仍需你自己准备</b>：把 <code>.pth</code> 放进
-            <code>rvc\assets\weights</code>，配套 <code>.index</code> 放进 <code>rvc\assets\indices</code>。
-          </div>
-          <div style="margin: 0 12px 12px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap">
-            <button class="primary" :disabled="installing" @click="installRvc()">
-              {{ installing ? '正在安装…' : '下载并安装 RVC（约 464 MB）' }}
-            </button>
-            <button class="mini" :disabled="installing" @click="installRvc(true)">从本地离线包安装…</button>
-            <span class="muted" style="font-size: 12px">{{ installText }}</span>
-          </div>
-          <div v-if="installing || installPercent" style="margin: 0 12px 12px">
-            <div class="bar"><i :style="{ width: installPercent + '%' }"></i></div>
-          </div>
-          <div v-if="installError" class="alert" style="margin: 0 12px 12px">{{ installError }}</div>
-        </div>
-
-        <template v-else>
-          <div class="pick">
-            <button class="primary" @click="pickAudio">选择歌曲</button>
-            <span class="muted mono ellipsis" :title="fileName">{{ fileName || 'mp3 / wav / m4a 都可以' }}</span>
-          </div>
-          <p class="hint">选好后在右侧点「开始转换」。带伴奏的歌不用自己分离，勾上自动处理就行。</p>
-        </template>
-      </section>
-
-      <section class="card">
-        <div class="editor-head"><span>说明</span></div>
-        <ul class="tips">
-          <li>先用 UVR5 把歌分离成人声和伴奏（CPU，约 1~3 分钟/首；带伴奏的歌勾上「自动分离」即可）</li>
-          <li>再用 RVC 把人声换成你训练的音色（GPU，约 15 秒/首）</li>
-          <li>最后按 -16 LUFS 混音导出，结果在输出目录，文件名带时间戳</li>
-          <li>转换期间会暂停语音合成服务以释放显存，结束后自动恢复</li>
-          <li>检索率越高越像本人、也越容易带出素材里的混响；卡音/破音就把「保护」调到 0.4~0.5</li>
-        </ul>
-      </section>
-
-      <section class="card">
-        <div class="editor-head">
-          <span>转换结果</span>
-          <b class="mono" v-if="running">{{ stageLabel[stage] || '处理中…' }} · 已用 {{ elapsedText }}</b>
-          <span class="head-actions" v-else-if="result">
-            <button class="mini" @click="play">再播一次</button>
-            <button class="mini" @click="openOutputDir">打开目录</button>
-          </span>
-          <span class="muted" v-else>等待生成</span>
-        </div>
-
-        <template v-if="running">
-          <div class="bar"><i class="active"></i></div>
-          <div class="run-log">
-            <div v-for="(line, i) in logLines" :key="i" class="run-log-line">{{ line }}</div>
-          </div>
-          <div class="muted run-tip">分离人声约 1~3 分钟；换音色约 15 秒；混音约 5 秒。别关窗口。</div>
-        </template>
-
-        <template v-else-if="result">
-          <audio ref="audioEl" :src="resultUrl" controls style="width:100%;height:34px"></audio>
-          <div class="path-row">
-            <span class="mono path">{{ result.path }}</span>
-            <button class="mini" @click="copyPath">复制路径</button>
-          </div>
-
-          <div v-if="score" class="score" :class="score.grade">
-            <div class="score-head">
-              <b>这首歌和音色的匹配度：{{ score.label }}</b>
-              <span class="score-num mono">{{ (score.corr * 100).toFixed(0) }}%</span>
-            </div>
-            <div class="score-grid">
-              <span>音高跟随 <b class="mono">{{ (score.corr * 100).toFixed(0) }}%</b></span>
-              <span>音准偏差 <b class="mono">{{ score.cents }} 音分</b></span>
-              <span>八度跳变 <b class="mono">{{ score.octave }}%</b></span>
-              <span>原唱发声 <b class="mono">{{ score.voiced }}%</b></span>
-            </div>
-            <p class="score-tip">{{ score.tip }}</p>
-          </div>
-        </template>
-
-        <div v-else class="empty">
-          <b>还没有生成结果</b>
-          选好歌、调好参数，点右侧「开始转换」；成品会写进输出目录，并在这里试听。
-        </div>
-      </section>
-
-      <div v-if="error" class="alert">{{ error }}</div>
-
-      <section class="card">
-        <div class="editor-head"><span>最近转换</span><button class="mini" @click="openCoverLog">查看日志</button></div>
-        <div class="hist-list">
-          <button v-for="h in convertHistory" :key="h.path" class="hist" @click="replay(h)">
-            <span class="hist-time mono">{{ h.time }}</span>
-            <span class="hist-text">{{ h.name }}</span>
-            <span class="hist-voice">{{ h.voice || '完成' }}</span>
+      <div class="lib-sec grow">
+        <div class="lib-label">最近转换 <span class="muted">{{ convertHistory.length }}</span></div>
+        <div class="lib-list">
+          <button v-for="h in convertHistory" :key="h.path" class="lib-item" @click="replay(h)">
+            <span class="mono t">{{ h.time }}</span>
+            <span class="ellipsis">{{ h.name }}</span>
           </button>
-          <div v-if="!convertHistory.length" class="empty">本次启动还没有转换记录，转换完成的歌会按时间列在这里。</div>
+          <div v-if="!convertHistory.length" class="muted small">还没有成品</div>
         </div>
-      </section>
+      </div>
 
-      <section class="card">
-        <div class="editor-head"><span>输出</span></div>
-        <div class="empty">
-          <b>文件写到哪里</b>
-          翻唱成品统一保存在程序目录下的「Switch Output」文件夹，文件名带时间戳，格式 WAV（44.1k / 立体声，-16 LUFS 归一）。
+      <div class="lib-sec">
+        <div class="lib-label">RVC 环境</div>
+        <div class="muted small">{{ info.ok ? ('已就绪 · ' + (info.models || []).length + ' 个模型') : '未安装' }}</div>
+        <div class="lib-btns">
+          <button class="btn mini" @click="openRvc">目录</button>
+          <button class="btn mini" @click="importModel">导入</button>
+          <button class="btn mini" @click="refresh">刷新</button>
         </div>
-        <div style="margin: 0 12px 12px">
-          <button class="mini" @click="openOutputDir">打开输出目录</button>
-          <button class="mini" @click="openCoverLog">打开翻唱日志</button>
-          <label class="muted" style="display: inline-flex; align-items: center; gap: 6px; font-size: 11px; margin-left: 10px">
-            <input type="checkbox" v-model="cleanTemp" @change="saveCleanTemp" />
-            只保留成品，自动清理中间文件
-          </label>
-        </div>
-      </section>
-    </div>
+      </div>
+    </aside>
 
-    <aside class="split-side">
-      <section class="inspector">
-        <div class="inspector-head">转换设置</div>
-
-        <div class="field">
-          <div class="field-label"><span>音色模型</span></div>
-          <select v-model="model">
-            <optgroup label="最新模型">
-              <option v-for="m in finalModels" :key="m.path" :value="m.path">{{ m.name }} · {{ m.sizeMB }}MB</option>
-            </optgroup>
-            <optgroup label="训练检查点（同一个人，轮数不同）" v-if="historyModels.length">
-              <option v-for="m in historyModels" :key="m.path" :value="m.path">{{ m.name }}</option>
-            </optgroup>
-          </select>
-          <div class="model-actions">
-            <button class="mini prune" v-if="historyModels.length" @click="prune">清理旧检查点</button>
-            <button class="mini danger" :disabled="!model" @click="removeModel">删除此模型</button>
-          </div>
-          <span class="muted" style="font-size:11px">{{ modelHint }}</span>
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>检索索引</span></div>
-          <select v-model="index">
-            <option value="">不使用</option>
-            <option v-for="x in info.indices" :key="x.path" :value="x.path">{{ x.name }}</option>
-          </select>
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>检索率</span><b class="mono">{{ Number(indexRate).toFixed(2) }}</b></div>
-          <Slider v-model="indexRate" :min="0" :max="1" :step="0.05" />
-          <div class="muted" style="font-size: 11px; margin-top: 4px">越高越像本人，也越容易带出素材里的混响杂音</div>
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>保护（气声/齿音）</span><b class="mono">{{ Number(protect).toFixed(2) }}</b></div>
-          <Slider v-model="protect" :min="0" :max="0.7" :step="0.05" />
-          <div class="muted" style="font-size: 11px; margin-top: 4px">卡音、破音时调高（0.4~0.5），发闷时调低</div>
-        </div>
-
-        <div class="inspector-sep"></div>
-
-        <div class="field">
-          <label class="check-line"><input v-model="separate" type="checkbox" /> 自动分离人声 / 伴奏</label>
-        </div>
-
-        <div class="field">
-          <div class="field-label"><span>变调</span><b class="mono">{{ pitch > 0 ? '+' + pitch : pitch }} 半音</b></div>
-          <Slider v-model="pitch" :min="-12" :max="12" :step="1" />
-        </div>
-
-        <div class="field">
-          <div class="field-label">
-            <span>人声 / 伴奏</span>
-            <b class="mono">{{ balance < 50 ? '偏伴奏' : (balance > 50 ? '偏人声' : '均衡') }} {{ balance }}</b>
-          </div>
-          <Slider v-model="balance" :min="0" :max="100" :step="5" />
-          <div class="muted" style="font-size: 11px; margin-top: 4px">伴奏盖住人声就往右拉；人声太突出、伴奏听不清就往左</div>
-          <label class="muted" style="display: flex; align-items: center; gap: 6px; font-size: 11px; margin-top: 6px">
-            <input type="checkbox" v-model="autoMix" />
-            自动融合（先测两轨响度再配平，推荐开）
-          </label>
-        </div>
-
-        <div class="inspector-actions">
-          <button class="primary" :disabled="running || !inputFile" @click="convert">
+    <!-- 中：工作区 -->
+    <main class="stage">
+      <div class="stage-head">
+        <div class="stage-title">翻唱</div>
+        <div class="stage-sub mono ellipsis" :title="inputFile">{{ fileName || '选择一首歌开始' }}</div>
+        <div class="stage-actions">
+          <button class="btn primary" :disabled="running || !inputFile" @click="convert">
             {{ running ? (stageLabel[stage] || '处理中…') : '开始转换' }}
           </button>
-          <button class="mini" :disabled="!running" @click="stop">停止</button>
-          <span class="muted hint" v-if="running">首次运行要加载模型，约 10~60 秒</span>
-          <span class="hint-text" v-else-if="hintText">{{ hintText }}</span>
+          <button class="btn mini" :disabled="!running" @click="stop">停止</button>
         </div>
-</section>
+      </div>
+
+      <div class="steps" v-if="stepsVisible">
+        <div class="step" v-for="(s, i) in STEP_LIST" :key="s.key" :class="{ done: i < currentStep, active: i === currentStep }">
+          <span class="dot">{{ i < currentStep ? '✓' : (i + 1) }}</span>
+          <span class="txt">{{ s.label }}</span>
+        </div>
+        <div class="steps-meta mono">已用 {{ elapsedText }}</div>
+      </div>
+
+      <section class="card player-card" v-if="info.ok">
+        <template v-if="result">
+          <div class="player-head">
+            <span class="mono ellipsis">{{ result.path }}</span>
+            <button class="btn mini" @click="copyPath">复制路径</button>
+          </div>
+          <div class="wave-wrap">
+            <canvas ref="waveCanvas" class="wave" @click="seekWave"></canvas>
+            <div class="wave-cursor" :style="{ left: wavePercent + '%' }"></div>
+          </div>
+          <audio ref="audioEl" :src="resultUrl" controls class="player" @timeupdate="onTimeUpdate" @loadedmetadata="onTimeUpdate"></audio>
+          <div class="player-btns">
+            <button class="btn mini" @click="play">再播一次</button>
+            <button class="btn mini" @click="openCoverLog">翻唱日志</button>
+          </div>
+        </template>
+        <div v-else class="empty-player">
+          <svg class="empty-icon" viewBox="0 0 48 48" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round">
+            <path d="M6 24h3l3-8 4 16 4-22 4 26 4-18 3 10 3-6h8" />
+          </svg>
+          <div class="big">还没有成品</div>
+          <div class="muted">左边选歌（或把歌拖进窗口）· 右边调参数 · 点「开始转换」</div>
+          <div class="muted small">带伴奏的歌勾上「自动分离」，成品存到 Switch Output</div>
+        </div>
+      </section>
+
+      <section class="card score-card" v-if="score" :class="score.grade">
+        <div class="score-head">
+          <b>匹配度：{{ score.label }}</b>
+          <span class="mono">{{ (score.corr * 100).toFixed(0) }}%</span>
+        </div>
+        <div class="score-grid">
+          <span>音高跟随 <b class="mono">{{ (score.corr * 100).toFixed(0) }}%</b></span>
+          <span>音准偏差 <b class="mono">{{ score.cents }} 音分</b></span>
+          <span>八度跳变 <b class="mono">{{ score.octave }}%</b></span>
+          <span>原唱发声 <b class="mono">{{ score.voiced }}%</b></span>
+        </div>
+        <p class="muted small" style="margin: 6px 0 0">{{ score.tip }}</p>
+      </section>
+
+      <section class="card log-card">
+        <div class="log-head">
+          <span>转换日志</span>
+          <button class="btn mini" @click="openCoverLog">打开文件</button>
+        </div>
+        <div class="log-body" :class="{ compact: !logOpen }">
+          <div v-for="(l, i) in (logOpen ? logLines : logLines.slice(-3))" :key="i">{{ l }}</div>
+          <div v-if="!logLines.length" class="muted small">暂无日志</div>
+        </div>
+        <button class="log-toggle" v-if="logLines.length > 3" @click="logOpen = !logOpen">
+          {{ logOpen ? '收起' : '展开全部（' + logLines.length + ' 行）' }}
+        </button>
+      </section>
+
+      <section class="card install-card" v-if="!info.ok">
+        <div class="big">还没有安装 RVC 运行环境</div>
+        <div class="muted">翻唱需要 RVC（约 464 MB），装一次就行。</div>
+        <div class="player-btns" style="margin-top: 10px">
+          <button class="btn primary" :disabled="installing" @click="installRvc()">
+            {{ installing ? (installText || '安装中…') : '下载并安装 RVC' }}
+          </button>
+          <button class="btn mini" :disabled="installing" @click="installRvc(true)">从本地离线包安装…</button>
+        </div>
+        <div class="bar" v-if="installing || installPercent"><i :style="{ width: installPercent + '%' }"></i></div>
+        <div class="alert" v-if="installError">{{ installError }}</div>
+      </section>
+
+      <div class="muted small" v-if="estimateText && !running">{{ estimateText }}</div>
+      <div class="alert" v-if="error">{{ error }}</div>
+      <div class="retry-row" v-if="error && inputFile"><button class="btn mini" @click="convert">重试</button></div>
+    </main>
+
+    <!-- 右：参数 -->
+    <aside class="insp">
+      <div class="insp-title">参数</div>
+
+      <div class="insp-sec">
+        <label class="insp-label">音色模型</label>
+        <select v-model="model" class="sel">
+          <optgroup label="最新模型">
+            <option v-for="m in finalModels" :key="m.path" :value="m.path">{{ m.name }} · {{ m.sizeMB }}MB</option>
+          </optgroup>
+          <optgroup label="历史检查点" v-if="showHistory && historyModels && historyModels.length">
+            <option v-for="m in historyModels" :key="m.path" :value="m.path">{{ m.name }} · {{ m.sizeMB }}MB</option>
+          </optgroup>
+        </select>
+        <label class="insp-label" style="margin-top: 8px">检索索引</label>
+        <select v-model="index" class="sel">
+          <option value="">不使用索引（更快，但没那么像）</option>
+          <option v-for="i in info.indices" :key="i.path" :value="i.path">{{ i.name }}</option>
+        </select>
+      </div>
+
+      <div class="insp-sec">
+        <div class="presets">
+          <button v-for="p in PRESETS" :key="p.key" class="preset" @click="applyPreset(p)">{{ p.label }}</button>
+        </div>
+        <div class="row"><span>检索率</span><input class="num" type="number" step="0.05" min="0" max="1" v-model.number="indexRate" /></div>
+        <Slider v-model="indexRate" :min="0" :max="1" :step="0.05" />
+
+        <div class="row"><span>保护（气声/齿音）</span><input class="num" type="number" step="0.05" min="0" max="0.7" v-model.number="protect" /></div>
+        <Slider v-model="protect" :min="0" :max="0.7" :step="0.05" />
+
+        <div class="row"><span>人声 / 伴奏</span><input class="num" type="number" step="5" min="0" max="100" v-model.number="balance" /></div>
+        <Slider v-model="balance" :min="0" :max="100" :step="5" />
+
+        <div class="row"><span>变调（半音）</span><input class="num" type="number" step="1" min="-12" max="12" v-model.number="pitch" /></div>
+        <Slider v-model="pitch" :min="-12" :max="12" :step="1" />
+        <div class="advice" v-if="pitchAdvice && pitchAdvice.ok && pitchAdvice.shift !== pitch">
+          <span>这首歌中位音高 {{ pitchAdvice.median }} Hz，建议变调 {{ pitchAdvice.shift > 0 ? '+' + pitchAdvice.shift : pitchAdvice.shift }}</span>
+          <button class="preset" style="flex:0 0 auto" @click="applyPitchAdvice">采纳</button>
+        </div>
+      </div>
+
+      <div class="insp-sec">
+        <label class="chk"><input type="checkbox" v-model="separate" /> 自动分离人声 / 伴奏</label>
+        <label class="chk"><input type="checkbox" v-model="autoMix" /> 自动融合（测响度配平）</label>
+        <label class="chk"><input type="checkbox" v-model="cleanTemp" @change="saveCleanTemp" /> 只保留成品</label>
+      </div>
     </aside>
   </div>
 </template>
 
 <style scoped>
+.daw { display: grid; grid-template-columns: 188px minmax(0, 1fr) 236px; gap: 0; height: 100%; background: var(--bg); }
+.daw > * { min-height: 0; }
 
-.model-actions { display: flex; gap: 6px; margin-top: 2px; }
+/* 左：素材库 */
+.lib { display: flex; flex-direction: column; gap: 10px; padding: 10px; border-right: 1px solid var(--line); overflow-y: auto; }
+.lib-title, .insp-title { font-size: 12px; letter-spacing: 2px; color: var(--muted); padding: 2px 2px 6px; }
+.lib-sec { display: flex; flex-direction: column; gap: 6px; }
+.lib-sec.grow { flex: 1; min-height: 90px; }
+.lib-label { font-size: 11.5px; color: var(--muted); display: flex; justify-content: space-between; }
+.lib-file { font-size: 11.5px; color: var(--text-soft); word-break: break-all; line-height: 1.5; }
+.lib-list { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; }
+.lib-item { display: flex; gap: 6px; align-items: center; text-align: left; padding: 5px 6px; border-radius: 6px; border: 1px solid transparent; background: transparent; color: var(--text-soft); font-size: 12px; cursor: pointer; }
+.lib-item:hover { background: rgba(0,0,0,.045); border-color: var(--line); }
+.lib-item .t { color: var(--muted); font-size: 11px; flex: 0 0 auto; }
+.lib-btns { display: flex; gap: 4px; }
 
-.model-actions .mini { margin: 0; }
+/* 中：工作区 */
+.stage { display: flex; flex-direction: column; gap: 10px; padding: 10px 12px; overflow-y: auto; }
+.stage-head { display: flex; align-items: center; gap: 10px; }
+.stage-title { font-size: 15px; font-weight: 600; }
+.stage-sub { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); }
+.stage-actions { display: flex; gap: 6px; }
+.progress { display: flex; flex-direction: column; gap: 4px; }
+.progress-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-soft); }
 
-.pick { display: flex; align-items: center; gap: 12px; margin: 4px 0 6px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; }
+.player-head { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--muted); margin-bottom: 8px; }
+.player-head span { flex: 1; min-width: 0; }
+.player { width: 100%; height: 34px; }
+.player-btns { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
+.empty-player { text-align: center; padding: 18px 8px; display: flex; flex-direction: column; gap: 6px; }
+.empty-player .big { font-size: 13.5px; color: var(--text-soft); }
 
-.pick .ellipsis { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.score-card { border-left: 3px solid var(--accent); }
+.score-head { display: flex; justify-content: space-between; font-size: 12.5px; margin-bottom: 6px; }
+.score-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; font-size: 11.5px; color: var(--text-soft); }
+.score-card.good { border-left-color: var(--ok); }
+.score-card.mid { border-left-color: #d8a13a; }
+.score-card.bad { border-left-color: #d9534f; }
 
-.path-row { margin-top: 10px; }
+.log-card { flex: 1; display: flex; flex-direction: column; min-height: 110px; }
+.log-head { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.log-body { flex: 1; overflow-y: auto; font-family: var(--mono, monospace); font-size: 11.5px; line-height: 1.7; color: var(--text-soft); }
+.log-body > div { white-space: pre-wrap; }
 
-.path-row .path { font-size: 12.5px; color: var(--muted-2); word-break: break-all; }
+.install-card { text-align: center; display: flex; flex-direction: column; gap: 8px; align-items: center; padding: 22px 12px; }
+.install-card .big { font-size: 14px; }
 
-.check-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-2); }
+/* 右：参数 */
+.insp { display: flex; flex-direction: column; border-left: 1px solid var(--line); overflow-y: auto; }
+.insp-title { padding: 12px 12px 8px; }
+.insp-sec { display: flex; flex-direction: column; gap: 5px; padding: 8px 12px; border-top: 1px solid var(--line-soft, var(--line)); }
+.insp-label { font-size: 11.5px; color: var(--muted); }
+.sel { width: 100%; font-size: 12px; padding: 5px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+.row { display: flex; justify-content: space-between; align-items: center; font-size: 12px; color: var(--text-soft); margin-top: 4px; }
+.chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-soft); padding: 3px 0; }
+.insp-foot { margin-top: auto; padding: 10px 12px 12px; }
 
-.hint-text { font-size: 12.5px; color: var(--accent); text-align: center; }
+.btn { border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 7px; padding: 6px 12px; font-size: 12.5px; cursor: pointer; }
+.btn:hover { border-color: var(--muted-2, var(--line)); }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+.btn.primary:disabled { opacity: .5; cursor: default; }
+.btn.mini { padding: 4px 9px; font-size: 11.5px; }
+.btn.wide { width: 100%; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.small { font-size: 11px; }
 
-.cover { gap: 16px; }
+/* 波形图 */
+.wave-wrap { position: relative; width: 100%; margin-bottom: 6px; }
+.wave { width: 100%; height: 56px; display: block; cursor: pointer; border-radius: 6px; background: var(--panel-2, rgba(0,0,0,.03)); }
+.wave-cursor { position: absolute; top: 2px; bottom: 2px; width: 2px; background: var(--accent); opacity: .85; pointer-events: none; border-radius: 1px; }
 
-.hint-text { font-size: 12.5px; color: var(--accent); }
-
-
-.score {
-  margin-top: 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  padding: 12px 14px;
-  background: var(--panel-2);
+/* 数值输入框 */
+.num {
+  width: 62px; text-align: right; font-family: var(--mono, monospace); font-size: 12px;
+  padding: 2px 6px; border-radius: 6px; border: 1px solid var(--line);
+  background: var(--card); color: var(--text);
 }
+.num:focus { border-color: var(--accent); outline: 1px solid var(--accent-line); outline-offset: -1px; }
 
-.score.good { border-color: rgba(79, 184, 154, .45); }
+/* 日志折叠 */
+.log-body.compact { mask-image: none; }
+.log-toggle {
+  align-self: flex-start; margin-top: 6px; background: transparent; border: 0;
+  color: var(--accent); font-size: 11.5px; cursor: pointer; padding: 2px 0;
+}
+.log-toggle:hover { text-decoration: underline; }
 
-.score.mid { border-color: rgba(217, 160, 91, .45); }
+/* 拖拽高亮 */
+.daw.drag-over { outline: 2px dashed var(--accent); outline-offset: -4px; border-radius: 10px; }
 
-.score.bad { border-color: rgba(228, 103, 95, .45); }
+/* 四段步骤条 */
+.steps { display: flex; align-items: center; gap: 6px; padding: 2px 2px 0; }
+.step { display: flex; align-items: center; gap: 5px; padding: 3px 9px 3px 4px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); font-size: 11.5px; }
+.step .dot { width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; background: var(--panel-2); color: var(--muted); }
+.step.active { border-color: var(--accent); color: var(--accent); }
+.step.active .dot { background: var(--accent); color: #fff; }
+.step.done { border-color: var(--accent-line); color: var(--text-soft); }
+.step.done .dot { background: var(--accent-soft); color: var(--accent); }
+.steps-meta { margin-left: auto; font-size: 11.5px; color: var(--muted); }
 
-.score-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+/* 参数预设 */
+.presets { display: flex; gap: 4px; margin-bottom: 2px; }
+.preset {
+  flex: 1; padding: 4px 6px; font-size: 11.5px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--card); color: var(--text-soft); cursor: pointer;
+}
+.preset:hover { border-color: var(--accent-line); color: var(--accent); }
 
-.score-head b { font-size: 12.5px; font-weight: 600; }
+/* 变调建议 */
+.advice { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11.5px; color: var(--text-soft); }
+.advice span { flex: 1; min-width: 0; line-height: 1.5; }
 
-.score.good .score-head b { color: var(--ok); }
+/* 队列 */
+.queue-item { display: flex; align-items: center; gap: 6px; }
+.queue-item .ellipsis { flex: 1; min-width: 0; }
+.q-del { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 4px; }
+.q-del:hover { color: var(--err); }
 
-.score.mid .score-head b { color: var(--warn); }
-
-.score.bad .score-head b { color: var(--err); }
-
-.score-num { font-size: 15px; font-weight: 650; }
-
-.score-grid { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 10px 0 8px; font-size: 12.5px; color: var(--muted); }
-
-.score-grid b { color: var(--text); font-weight: 550; }
-
-.score-tip { margin: 0; font-size: 12.5px; line-height: 1.7; color: var(--muted); }
-
-.score-tip:empty { display: none; }
-
-.head-actions { display: flex; align-items: center; gap: 8px; }
-
-.row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
-
-.lbl { flex: 0 0 68px; font-size: 12px; color: var(--muted); }
-
-.sel { flex: 1; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 7px 10px; font-size: 12.5px; }
-
-.opts { display: flex; align-items: center; gap: 16px; font-size: 12px; color: var(--muted); }
-
-.num { width: 62px; background: var(--bg-2); border: 1px solid var(--line); border-radius: 8px; color: var(--text); padding: 4px 6px; font-size: 12px; }
-
-.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 420px; }
-
-.run-log { max-height: 190px; overflow-y: auto; font-family: var(--mono, monospace); font-size: 11.5px; line-height: 1.75; color: var(--text-soft); }
-.run-log-line { white-space: pre-wrap; }
-.run-status { margin-top: 10px; }
-.run-line { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-soft); margin-bottom: 4px; }
-.run-tip { font-size: 11px; margin-top: 4px; }
-.bar { height: 3px; border-radius: 2px; background: var(--line-soft); overflow: hidden; margin: 6px 0 12px; }
-
-.bar i { display: block; height: 100%; width: 0; background: var(--accent); }
-
-.bar i.active { width: 100%; animation: pulse 1.4s ease-in-out infinite; }
- 0%, 100% { opacity: .35; }
- 50% { opacity: 1; }
-
-.actions { display: flex; align-items: center; gap: 10px; }
-
-.primary { height: 28px; padding: 0 16px; }
-
-.primary:disabled { opacity: .5; }
-
-.mini { background: transparent; border-color: transparent; color: var(--muted); }
-
-.ok { margin-top: 10px; font-size: 12px; color: var(--ok); word-break: break-all; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-
-.tips { margin: 0; padding-left: 18px; font-size: 12px; color: var(--muted); line-height: 1.9; }
-
-code { background: var(--panel-2); padding: 0 4px; border-radius: 4px; }
+.empty-icon { color: var(--accent-line); opacity: .8; margin-bottom: 2px; }
 </style>

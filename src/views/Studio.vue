@@ -1,12 +1,13 @@
 <script setup>
 import Slider from '../components/Slider.vue';
+import { uiState } from '../store';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import Train from './Train.vue';
 import Settings from './Settings.vue';
 import GuideOverlay from '../components/GuideOverlay.vue';
-import Book from './Book.vue';
+
 import Cover from './Cover.vue';
-import Profile from './Profile.vue';
+
 
 const props = defineProps({ phase: { type: String, default: 'starting' } });
 
@@ -30,7 +31,7 @@ const showLog = ref(false);
 const openMenu = ref('');
 const MENUS = [
   { id: 'file', label: '文件', items: [
-    { label: '导入参考音频…', act: 'importRef' },
+    { label: '打开翻唱日志', act: 'coverLog' },
     { label: '打开输出目录', act: 'output' },
     { sep: true },
     { label: '退出', act: 'quit' }
@@ -47,14 +48,32 @@ const MENUS = [
   ] }
 ];
 const aboutOpen = ref(false);
+const aboutInfo = ref({ models: '—', train: false });
+async function loadAbout() {
+  try {
+    const info = await window.api.rvcInfo();
+    aboutInfo.value.models = String(((info && info.models) || []).length) + ' 个';
+  } catch (_) {}
+  try {
+    const sp = await window.api.rvcTrainSupport();
+    aboutInfo.value.train = !!(sp && sp.hasTrain);
+  } catch (_) {}
+}
 const appVersion = ref('1.0.0');
 const patchReady = ref(null); // {version,build} 已下载待应用
+const patchDialog = ref(false);
+function closePatchDialog() { patchDialog.value = false; }
+async function skipPatch() {
+  try { await window.api.configSet({ skipPatch: String((patchReady.value && patchReady.value.version) || '') }); } catch (_) {}
+  patchDialog.value = false;
+  patchReady.value = null;
+}
 function toggleMenu(id) { openMenu.value = openMenu.value === id ? '' : id; }
 function closeMenu() { openMenu.value = ''; }
 function runMenu(it) {
   openMenu.value = '';
   switch (it.act) {
-    case 'importRef': importRef(); break;
+        case 'coverLog': window.api.openCoverLog(); break;
     case 'output': openOutput(); break;
     case 'log': showLog.value = !showLog.value; break;
     case 'theme': {
@@ -65,7 +84,7 @@ function runMenu(it) {
       break;
     }
     case 'guide': showGuide.value = true; break;
-    case 'about': aboutOpen.value = true; break;
+        case 'about': loadAbout(); aboutOpen.value = true; break;
     case 'update': checkUpdate(); break;
     case 'quit': window.close(); break;
   }
@@ -83,11 +102,9 @@ const ICON = {
   settings: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" stroke-linecap="round"/></svg>'
 };
 
+function fmtSec(s) { const m = Math.floor((s || 0) / 60); const x = (s || 0) % 60; return m + ':' + String(x).padStart(2, '0'); }
+
 const MODES = [
-  { id: 'single', label: '单句合成', icon: ICON.single },
-  { id: 'batch', label: '批量合成', icon: ICON.batch },
-  { id: 'book', label: '音频书', icon: ICON.book },
-  { id: 'profile', label: '测声', icon: ICON.profile },
   { id: 'cover', label: '翻唱', icon: ICON.cover, needsRvc: true },
   { id: 'train', label: '训练', icon: ICON.train },
   { id: 'settings', label: '设置', icon: ICON.settings }
@@ -121,7 +138,7 @@ async function openOutput() {
   if (r && r.ok === false) error.value = '打开输出目录失败：' + (r.error || '未知错误');
 }
 
-const mode = ref(['single', 'batch', 'book', 'profile', 'cover', 'train', 'settings'].includes(hashMode) ? hashMode : 'single');
+const mode = ref(['cover', 'train', 'settings'].includes(hashMode) ? hashMode : 'cover');
 const queue = ref([]);
 const batchRunning = ref(false);
 const batchDir = ref('');
@@ -383,7 +400,7 @@ onMounted(async () => {
     if (e.key === 'F1') { e.preventDefault(); showGuide.value = !showGuide.value; }
   });
   window.api.state().then((s) => { if (s && s.version) appVersion.value = s.version; }).catch(() => {});
-  window.api.on('patch:pending', (p) => { patchReady.value = p || {}; });
+  window.api.on('patch:pending', (p) => { patchReady.value = p || {}; patchDialog.value = true; });
   window.api.rvcInfo().then((r) => { rvcReady.value = !!(r && r.ok); }).catch(() => { rvcReady.value = false; });
   window.api.on('phase', (p) => {
     if (p.phase === 'ready') {      const first = !ready.value;
@@ -655,286 +672,95 @@ function replay(item) {
           </template>
         </div>
       </div>
-      <div class="menubar-right">织声 WeaveVoice</div>
     </div>
 
-    <div class="toolbar">
+
+
+    <nav class="navrail">
+
       <button
         v-for="m in visibleModes" :key="m.id"
-        class="tool" :class="{ on: mode === m.id }"
+        class="nav-item" :class="{ on: mode === m.id }"
         @click="mode = m.id"
-      >{{ m.label }}</button>
-      <div class="sep"></div>
-      <button class="ghost mini" @click="openOutput">输出目录</button>
-      <button class="ghost mini" @click="checkUpdate">{{ updateLabel }}</button>
-      <span class="spacer"></span>
-      <button class="mini" v-if="patchReady" @click="patchRestartNow" style="color: var(--accent)">
-        新版本 {{ patchReady.version }} · 点此重启生效
+      >
+        <svg class="nav-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <template v-if="m.id === 'cover'"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3z" /><path d="M5 11a7 7 0 0 0 14 0" /><path d="M12 18v3" /></template>
+          <template v-else-if="m.id === 'train'"><path d="M4 19V9" /><path d="M9 19V5" /><path d="M14 19v-7" /><path d="M19 19v-4" /></template>
+          <template v-else><circle cx="12" cy="12" r="3" /><path d="M20 12a8 8 0 1 1-2.3-5.6" /></template>
+        </svg>
+        <span>{{ m.label }}</span>
       </button>
-      <span class="info">
-        <span v-if="currentVoice">{{ currentVoice.name }} · {{ currentVoice.role === 'sing' ? '唱歌' : '朗读' }}</span>
-        <span v-if="mode === 'single' && running"> · 合成中 {{ elapsed }}s</span>
-        <span v-if="mode === 'batch'"> · {{ queue.length }} 句</span>
-      </span>
-    </div>
-
-    <div class="workspace">
-      <aside class="rail" :class="{ collapsed: !sideInfo }">
-
-      <div class="side-group" v-if="sideInfo">
-        <div class="side-head">音色</div>
-        <div class="side-list">
-          <button
-            v-for="v in voices" :key="v.sovits"
-            class="voice-row" :class="{ on: currentVoice && currentVoice.sovits === v.sovits }"
-            @click="pickVoice(v)"
-          >
-            <span class="voice-dot"></span>
-            <span class="voice-name">{{ v.name }}</span>
-            <span class="voice-role" :class="v.role">{{ v.role === 'sing' ? '唱' : '读' }}</span>
-          </button>
-          <div v-if="!voices.length" class="empty">没有找到模型权重</div>
-        </div>
+      <div class="nav-gap"></div>
+      <div class="nav-bottom">
+        <button class="icon-btn" title="打开输出目录" @click="openOutput">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 7.5A1.5 1.5 0 0 1 4.5 6H9l1.6 2H19.5A1.5 1.5 0 0 1 21 9.5V17a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17z" />
+          </svg>
+        </button>
+        <button class="icon-btn" :title="updateLabel" @click="checkUpdate">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 12a8 8 0 1 1-2.6-5.9" />
+            <path d="M20 4.5V9h-4.5" />
+          </svg>
+        </button>
+        <button class="icon-btn accent" v-if="patchReady" :title="'新版本 ' + patchReady.version + '，点此重启生效'" @click="patchRestartNow">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v10" /><path d="M7.5 9.5 12 14l4.5-4.5" /><path d="M5 19h14" />
+          </svg>
+        </button>
       </div>
+    </nav>
+<div class="workspace">
+      
 
-      <div class="side-group grow" v-if="refInfo">
-        <div class="side-head">
-          参考音频
-          <span class="head-actions">
-            <button class="mini" @click="tidyRefs" :disabled="!refs.length">整理</button>
-            <button class="mini" @click="importRef">导入</button>
-          </span>
-        </div>
-        <div class="side-list scroll">
-          <div v-for="r in refs" :key="r.path" class="ref-item">
-            <button
-              class="ref-row" :class="{ on: currentRef && currentRef.path === r.path }"
-              @click="selectRef(r)" :title="r.text || '缺参考文本'"
-            >
-              <span class="ref-name">{{ r.name }}</span>
-              <span class="ref-state" :class="{ ok: r.text }">{{ r.text ? '已填词' : '缺词' }}</span>
-            </button>
-            <button class="ref-del" title="删除" @click.stop="deleteRef(r)">×</button>
-          </div>
-          <div v-if="!refs.length" class="empty">还没有参考音频</div>
-        </div>
-      </div>
-
-      <pre v-if="showLog" class="log mono">{{ log.join('\n') }}</pre>
-    </aside>
 
     <main class="main">
       <div class="page-body" ref="bodyEl">
         <Train v-if="mode === 'train'" @refresh="reloadVoices" />
-        <Book v-else-if="mode === 'book'" :ready="ready" />
-        <Profile v-else-if="mode === 'profile'" />
         <Cover v-else-if="mode === 'cover'" :ready="ready" :pitch-hint="coverPitch" />
         <Settings v-else-if="mode === 'settings'" :voices-count="voices.length" @guide="showGuide = true" />
 
-        <div v-else class="synth">
-          <div class="synth-main">
-            <section class="card editor">
-              <div class="editor-head">
-                <span>合成文本</span>
-                <div class="editor-actions">
-                  <span class="count mono">{{ charCount }} 字</span>
-                  <button class="mini" @click="useSample">示例</button>
-                  <button class="mini" @click="text = ''">清空</button>
-                </div>
-              </div>
-              <textarea
-                v-model="text"
-                class="text"
-                placeholder="输入要合成的文字…（建议一次一句，30 字以内最稳）"
-                spellcheck="false"
-                @keydown.ctrl.enter.prevent="synthesize"
-              ></textarea>
-            </section>
-
-            <section class="card">
-              <div class="editor-head">
-                <span>参考音频文本 <em>（必须与音频逐字对应）</em></span>
-                <span class="muted mono">{{ currentRef ? currentRef.name : '未选择' }}</span>
-              </div>
-              <input
-                v-if="currentRef"
-                v-model="refText"
-                type="text"
-                class="mono wide"
-                placeholder="这段参考音频里说的原话，例如：嗟乎，师道之不传也久矣"
-                @blur="saveRefText"
-              />
-            </section>
-
-            <section v-if="currentRef" class="card">
-              <div class="editor-head">
-                <span>参考音频裁剪 <em>（拖动波形取 3~10 秒）</em></span>
-                <span class="muted mono">
-                  {{ selDur.toFixed(2) }}s / {{ waveDur ? waveDur.toFixed(1) + 's' : '—' }}
-                  <em :class="selValid ? 'ok' : 'warn'">{{ selValid ? '合规' : '需 3~10 秒' }}</em>
-                </span>
-              </div>
-              <canvas ref="cvEl" class="wave-cv" @mousedown.prevent="onWaveDown"></canvas>
-              <div class="wave-actions">
-                <button class="mini" :disabled="trimming || !selValid" @click="previewSel">试听选区</button>
-                <button class="mini" :disabled="trimming || !selValid" @click="saveSelAsRef">存为新参考</button>
-                <button class="mini" :disabled="!waveDur" @click="resetSel">重置</button>
-                <span class="muted" v-if="trimming">处理中…</span>
-              </div>
-              <audio v-if="previewUrl" :src="previewUrl" controls autoplay class="preview-audio"></audio>
-            </section>
-
-            <section v-if="mode === 'batch'" class="card">
-              <div class="editor-head">
-                <span>批量队列 <em>（{{ queue.length }} 句）</em></span>
-                <span class="muted mono" v-if="batchRunning">{{ batchDoneCount }} / {{ batchTotal }}</span>
-              </div>
-              <div class="q-list">
-                <div v-for="(q, i) in queue" :key="i" class="q-row" :class="q.status" :title="q.error || ''">
-                  <span class="q-index mono">{{ String(i + 1).padStart(2, '0') }}</span>
-                  <span class="q-text">{{ q.text }}</span>
-                  <span class="q-dur mono" v-if="q.dur">{{ q.dur.toFixed(1) }}s</span>
-                  <span class="q-state" :class="q.status">{{ statusLabel(q.status) }}</span>
-                  <button v-if="q.path" class="mini" @click="playItem(q)">试听</button>
-                </div>
-                <div v-if="!queue.length" class="empty">点右侧「重建队列」，按句号/问号自动拆句</div>
-              </div>
-            </section>
-
-            <section v-if="mode === 'single'" class="card">
-              <div class="editor-head">
-                <span>合成结果</span>
-                <span class="muted mono" v-if="result">{{ result.elapsed }}s · {{ (result.bytes / 1024).toFixed(0) }} KB</span>
-                <span class="muted" v-else>等待生成</span>
-              </div>
-              <template v-if="result">
-                <audio :src="result.url" controls autoplay></audio>
-                <div class="path-row">
-                  <span class="mono path">{{ result.path }}</span>
-                  <button class="mini" @click="copyPath">复制路径</button>
-                  <button class="mini" @click="openOutput">打开目录</button>
-                </div>
-              </template>
-              <div v-else class="empty">
-                <b>还没有生成结果</b>
-                输入要合成的文字，按 Ctrl + Enter 开始；音频会写入输出目录，并在这里试听。
-              </div>
-            </section>
-
-            <section v-if="mode === 'single'" class="card">
-              <div class="editor-head"><span>本次生成</span></div>
-              <div class="hist-list">
-                <button v-for="h in history" :key="h.path" class="hist" @click="replay(h)">
-                  <span class="hist-time mono">{{ h.time }}</span>
-                  <span class="hist-text">{{ h.text }}</span>
-                  <span class="hist-voice">{{ h.voice }}</span>
-                </button>
-                <div v-if="!history.length" class="empty">本次启动还没有生成记录，生成的句子会按时间列在这里。</div>
-              </div>
-            </section>
-
-            <div v-if="error" class="alert">{{ error }}</div>
-          </div>
-
-          <aside class="synth-side">
-            <section class="inspector">
-              <div class="inspector-head">生成参数</div>
-
-              <div class="field">
-                <div class="field-label"><span>语速</span><b class="mono">{{ params.speed.toFixed(2) }}</b></div>
-                <Slider v-model="params.speed" :min="0.6" :max="1.65" :step="0.05" />
-              </div>
-
-              <div class="field">
-                <div class="field-label"><span>采样步数</span><b class="mono">{{ params.steps }}</b></div>
-                <select v-model.number="params.steps">
-                  <option :value="4">4（最快）</option>
-                  <option :value="8">8（推荐）</option>
-                  <option :value="16">16</option>
-                  <option :value="32">32（最慢）</option>
-                </select>
-              </div>
-
-              <div class="inspector-sep"></div>
-
-              <div class="field">
-                <div class="field-label"><span>top_k</span><b class="mono">{{ params.topK }}</b></div>
-                <Slider v-model="params.topK" :min="1" :max="100" :step="1" />
-              </div>
-
-              <div class="field">
-                <div class="field-label"><span>top_p</span><b class="mono">{{ params.topP.toFixed(2) }}</b></div>
-                <Slider v-model="params.topP" :min="0" :max="1" :step="0.05" />
-              </div>
-
-              <div class="field">
-                <div class="field-label"><span>temperature</span><b class="mono">{{ params.temperature.toFixed(2) }}</b></div>
-                <Slider v-model="params.temperature" :min="0" :max="1" :step="0.05" />
-              </div>
-
-              <div class="inspector-sep"></div>
-
-              <div class="field">
-                <div class="field-label"><span>切分方式</span></div>
-                <select v-model="params.split">
-                  <option v-for="o in splitOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
-                </select>
-              </div>
-
-              <div class="inspector-sep"></div>
-
-              <div class="run-box">
-                <template v-if="mode === 'single'">
-                  <button class="primary wide" :disabled="!canRun" @click="synthesize">
-                    {{ running ? '合成中…' : '合成语音' }}
-                  </button>
-                  <span class="kbd-hint">Ctrl + Enter</span>
-                </template>
-                <template v-else>
-                  <button class="primary wide" :disabled="!queue.length || !currentRef || batchRunning" @click="runBatch(false)">
-                    {{ batchRunning ? `合成中 ${batchDoneCount}/${batchTotal}` : '开始批量合成' }}
-                  </button>
-                  <button class="wide" :disabled="batchRunning" @click="buildQueue">重建队列</button>
-                  <button v-if="batchRunning" class="wide" :disabled="batchCanceling" @click="cancelBatch">取消</button>
-                  <button v-else class="wide" :disabled="!queue.length" @click="runBatch(true)">只重试未完成</button>
-                  <button class="wide" :disabled="!batchDir" @click="exportBatch">导出 zip</button>
-                </template>
-              </div>
-            </section>
-
-        <section class="card" style="margin-top:12px">
-          <div class="editor-head"><span>输出</span></div>
-          <div class="empty">
-            <b>文件写到哪里</b>
-            单句合成直接写入输出目录；批量合成和有声书会按批次建子文件夹，文件名带时间戳。
-          </div>
-          <div style="margin:0 12px 12px">
-            <button class="mini" @click="openOutput">打开输出目录</button>
-          </div>
-        </section>
-          </aside>
-        </div>
       </div>
     </main>
     </div>
 
     <div class="statusbar">
       <span class="cell"><span class="dot" :class="{ on: ready }"></span>{{ ready ? '就绪' : '启动中…' }}</span>
-      <span class="cell">音色 {{ currentVoice ? currentVoice.name : '—' }}</span>
-      <span class="cell">参考 {{ currentRef ? currentRef.name : '未选' }}</span>
+      <span class="cell" v-if="uiState.running">{{ uiState.label }} · 已用 {{ fmtSec(uiState.elapsed) }}</span>
       <span class="cell mono">v{{ appVersion }}</span>
       <span class="cell grow"></span>
+      <span class="cell muted">翻唱 · RVC</span>
     </div>
 
     <GuideOverlay :open="showGuide" @close="showGuide = false" />
 
+    <div v-if="patchDialog && patchReady" class="about-mask" @click.self="closePatchDialog">
+      <div class="about update-dialog">
+        <div class="update-icon">
+          <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 4v10" /><path d="M7.5 9.5 12 14l4.5-4.5" /><path d="M5 19h14" />
+          </svg>
+        </div>
+        <div class="about-title">发现新版本 {{ patchReady.version }}</div>
+        <div class="about-sub">已经下载好了，重启即可生效（不用重新下载任何东西）</div>
+        <div class="update-note" v-if="patchReady.notes">{{ patchReady.notes }}</div>
+        <div class="about-actions update-actions">
+          <button class="primary" @click="patchRestartNow">立即重启更新</button>
+          <button class="mini" @click="closePatchDialog">稍后</button>
+          <button class="mini ghost" @click="skipPatch">跳过此版本</button>
+        </div>
+      </div>
+    </div>
+
     <div v-if="aboutOpen" class="about-mask" @click.self="aboutOpen = false">
       <div class="about">
         <div class="about-title">织声 WeaveVoice</div>
-        <div class="about-sub">本地 AI 语音合成与音色微调</div>
+        <div class="about-sub">本地 AI 翻唱 · 纯唱歌版</div>
         <div class="about-row"><span>版本</span><b class="mono">{{ appVersion }}</b></div>
         <div class="about-row"><span>作者</span><b>Koason</b></div>
         <div class="about-row"><span>联系</span><b class="mono">QQ 983064062</b></div>
+        <div class="about-row"><span>RVC 模型</span><b class="mono">{{ aboutInfo.models }}</b></div>
+        <div class="about-row"><span>训练组件</span><b>{{ aboutInfo.train ? '已安装' : '未安装' }}</b></div>
         <div class="about-copy">Copyright © 2026 Koason · 保留所有权利</div>
         <div class="about-actions">
           <button class="primary" @click="aboutOpen = false">确定</button>
@@ -1066,4 +892,17 @@ audio { width: 100%; height: 36px; }
 .about-copy { margin-top: 12px; font-size: 12px; color: var(--muted-2); }
 .about-actions { display: flex; justify-content: flex-end; margin-top: 14px; }
 .about-actions button { min-width: 88px; }
+
+/* 更新弹窗 */
+.update-dialog { text-align: center; max-width: 380px; }
+.update-icon { color: var(--accent); display: flex; justify-content: center; margin-bottom: 6px; }
+.update-note {
+  margin: 8px 0 4px; padding: 8px 10px; border-radius: 7px;
+  background: var(--accent-soft); color: var(--text-soft);
+  font-size: 12px; line-height: 1.6; text-align: left; max-height: 130px; overflow-y: auto;
+}
+.update-actions { display: flex; flex-direction: column; gap: 6px; }
+.update-actions .primary { width: 100%; }
+.update-actions .mini { width: 100%; }
+.update-actions .ghost { color: var(--muted); }
 </style>
