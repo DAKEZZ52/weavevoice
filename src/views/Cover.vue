@@ -312,6 +312,23 @@ function openCoverLog() { window.api.openCoverLog(); }
 
 function copyPath() { if (result.value) navigator.clipboard.writeText(result.value.path); }
 
+const boostRunning = ref('');
+async function boost(mode) {
+  if (!result.value || boostRunning.value) return;
+  boostRunning.value = mode;
+  pushLog(mode === 'fast' ? '开始：去噪 + 提人声（约 10 秒）' : '开始：分离重混，把人声顶到前面（约 3~5 分钟）');
+  try {
+    const r = await window.api.coverBoost({ path: result.value.path, mode });
+    if (!r || !r.ok) { error.value = friendlyError((r && r.error) || '处理失败'); pushLog('失败：' + error.value); return; }
+    const a = await window.api.readAudio({ path: r.path });
+    result.value = { path: r.path };
+    if (a && a.ok) { resultUrl.value = 'data:audio/wav;base64,' + a.base64; wavePeaks = null; wavePercent.value = 0; if (audioEl.value) { audioEl.value.src = resultUrl.value; audioEl.value.play().catch(() => {}); } setTimeout(() => { drawWave(); }, 120); }
+    convertHistory.value.unshift({ time: new Date().toTimeString().slice(0, 5), name: String(r.path).split(/[\\/]/).pop(), path: r.path, voice: mode === 'fast' ? '去噪' : '加强' });
+    pushLog('完成：' + String(r.path).split(/[\\/]/).pop());
+  } catch (e) { error.value = friendlyError(e.message || e); }
+  finally { boostRunning.value = ''; }
+}
+
 async function replay(h) {
   result.value = { path: h.path };
   const r = await window.api.readAudio({ path: h.path });
@@ -672,6 +689,12 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           <audio ref="audioEl" :src="resultUrl" controls class="player" @timeupdate="onTimeUpdate" @loadedmetadata="onTimeUpdate"></audio>
           <div class="player-btns">
             <button class="btn mini" @click="play">再播一次</button>
+            <button class="btn mini" :disabled="!!boostRunning" @click="boost('fast')">
+              {{ boostRunning === 'fast' ? '处理中…' : '去噪 + 提人声' }}
+            </button>
+            <button class="btn mini" :disabled="!!boostRunning" @click="boost('strong')">
+              {{ boostRunning === 'strong' ? '分离重混中…' : '强力提人声' }}
+            </button>
             <button class="btn mini" @click="openCoverLog">翻唱日志</button>
           </div>
         </template>

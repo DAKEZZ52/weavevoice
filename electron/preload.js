@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const channels = ['phase', 'log', 'download-progress', 'install-progress', 'batch:item', 'batch:done',
-  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'rvctrain:progress', 'rvctrain:log'];
+  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log'];
 
 contextBridge.exposeInMainWorld('api', {
   state: () => ipcRenderer.invoke('state'),
@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('api', {
   coverOutputs: () => ipcRenderer.invoke('cover-outputs'),
   coverDelete: (payload) => ipcRenderer.invoke('cover-delete', payload),
   coverHistory: () => ipcRenderer.invoke('cover-history'),
+  coverBoost: (opts) => ipcRenderer.invoke('cover-boost', opts),
   rvcTrainSupport: () => ipcRenderer.invoke('rvctrain:support'),
   rvcTrainStart: (opts) => ipcRenderer.invoke('rvctrain:start', opts),
   rvcTrainCancel: () => ipcRenderer.invoke('rvctrain:cancel'),

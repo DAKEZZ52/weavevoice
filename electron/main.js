@@ -1435,6 +1435,83 @@ ipcMain.handle('open-cover-log', async () => {
   } catch (err) { return { ok: false, error: err.message }; }
 });
 
+// 成品后处理：人声加强 / 去噪（fast=不用分离，strong=分离后重混）
+ipcMain.handle('cover-boost', async (_e, opts) => {
+  try {
+    const src = String((opts && opts.path) || '');
+    const mode = String((opts && opts.mode) || 'fast');
+    if (!src || !fs.existsSync(src)) return { ok: false, error: '找不到文件' };
+    const payload = payloadRoot();
+    const ff = path.join(payload, 'runtime', 'ffmpeg.exe');
+    const outDir = coverOutputDir();
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const base = path.basename(src).replace(/\.[^.]+$/, '');
+    const say = (stage, extra) => send('cover:boost', Object.assign({ stage }, extra || {}));
+
+    if (mode === 'fast') {
+      say('boost');
+      const out = path.join(outDir, base + '_去噪加强_' + stamp + '.wav');
+      const filt = 'afftdn=nr=12:nf=-28,highpass=f=70,'
+        + 'equalizer=f=250:t=q:w=1:g=-2,'
+        + 'equalizer=f=1200:t=q:w=1.2:g=2.5,'
+        + 'equalizer=f=2600:t=q:w=1.2:g=3.5,'
+        + 'equalizer=f=6000:t=q:w=1.5:g=1.5,'
+        + 'alimiter=limit=0.97:level=false,loudnorm=I=-15:TP=-1.5:LRA=11';
+      const r = await runProc(ff, ['-y', '-v', 'error', '-i', src, '-af', filt, '-ar', '48000', '-ac', '2', out], {});
+      if (r.code !== 0 || !fs.existsSync(out)) return { ok: false, error: '处理失败：' + (r.err || '').slice(-200) };
+      coverLog('后处理(快速)：' + path.basename(out));
+      notifyDone('处理完成', path.basename(out));
+      return { ok: true, path: out, mode };
+    }
+
+    // strong：分离 → 测电平 → 配平（人声比伴奏高 4dB）→ 混音
+    say('separating');
+    const work = path.join(payload, 'output', 'boost_' + stamp);
+    fs.mkdirSync(work, { recursive: true });
+    const sepScript = pyScript('uvr_separate.py');
+    const rt = pythonRuntime(payload);
+    const env = Object.assign({}, process.env, {
+      PATH: path.join(payload, 'runtime') + ';' + process.env.PATH,
+      PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1',
+      PYTHONPATH: rt.useBase ? payload + ';' + rt.site : payload
+    });
+    const sep = await new Promise((resolve) => {
+      const p = spawn(rt.exe, ['-u', sepScript, '--input', src, '--outdir', work, '--payload', payload, '--ffmpeg', ff, '--model', 'HP2_all_vocals', '--device', 'cpu'], { env, windowsHide: true });
+      let out = '';
+      p.stdout.on('data', (d) => { out += d; });
+      p.stderr.on('data', (d) => { out += d; });
+      p.on('close', (code) => resolve({ code, out }));
+    });
+    const m = [...String(sep.out).matchAll(/\{"type": "done"[^}]*\}/g)].map((x) => { try { return JSON.parse(x[0]); } catch (_) { return null; } }).filter(Boolean).pop();
+    if (!m || !fs.existsSync(m.vocal) || !fs.existsSync(m.inst)) return { ok: false, error: '分离失败：' + String(sep.out).slice(-200) };
+
+    say('mixing');
+    const lufs = async (file) => {
+      const r = await runProc(ff, ['-hide_banner', '-nostats', '-i', file, '-af', 'ebur128=peak=true', '-f', 'null', '-'], {});
+      const txt = (r.out || '') + (r.err || '');
+      const hits = [...txt.matchAll(/I:\s*(-?\d+(?:\.\d+)?)\s*LUFS/g)].map((x) => Number(x[1]));
+      return hits.length ? hits[hits.length - 1] : null;
+    };
+    const lv = await lufs(m.vocal);
+    const li = await lufs(m.inst);
+    let gv = 1.0;
+    let gi = 1.0;
+    if (lv !== null && li !== null) {
+      const delta = (lv + 4) - li;           // 把伴奏压到人声下方 4dB
+      gi = Math.pow(10, Math.max(-18, Math.min(12, -delta)) / 20);
+    } else { gv = 3.4; gi = 0.8; }
+    const out = path.join(outDir, base + '_人声加强_' + stamp + '.wav');
+    const filt = `[0:a]afftdn=nr=14:nf=-26,highpass=f=80,adeclick=w=55:o=90,volume=${gv.toFixed(3)},aresample=48000[v];`
+      + `[1:a]volume=${gi.toFixed(3)},aresample=48000[i];`
+      + '[v][i]amix=inputs=2:normalize=0:duration=shortest:dropout_transition=2,loudnorm=I=-15:TP=-1.5:LRA=11,alimiter=limit=0.97';
+    const mx = await runProc(ff, ['-y', '-v', 'error', '-i', m.vocal, '-i', m.inst, '-filter_complex', filt, '-ar', '48000', '-ac', '2', out], {});
+    fs.rmSync(work, { recursive: true, force: true });
+    if (mx.code !== 0 || !fs.existsSync(out)) return { ok: false, error: '混音失败' };
+    coverLog('后处理(强力)：人声 ' + (lv || 0).toFixed(1) + ' LUFS / 伴奏 ' + (li || 0).toFixed(1) + ' LUFS → 伴奏x' + gi.toFixed(2) + ' → ' + path.basename(out));
+    notifyDone('处理完成', path.basename(out));
+    return { ok: true, path: out, mode };
+  } catch (err) { return { ok: false, error: err.message }; }
+});
 ipcMain.handle('cover-history', () => {
   const cfg = readConfig();
   return { ok: true, history: Array.isArray(cfg.coverHistory) ? cfg.coverHistory : [], last: cfg.coverLast || null };
