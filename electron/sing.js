@@ -324,6 +324,35 @@ module.exports = function setupSing(ctx) {
     } catch (err) { return { ok: false, error: err.message }; }
   });
 
+  // 保存逐行歌词（可带 KRC 逐字 words）；写入 lyrics.lrc 与 meta.json
+  ipcMain.handle('sing:setLrcLines', async (_e, payload) => {
+    try {
+      const dir = dirOf(payload && payload.id);
+      const meta = dir && readMeta(dir);
+      if (!meta) return { ok: false, error: '先导入歌曲' };
+      const src = Array.isArray(payload && payload.lines) ? payload.lines : [];
+      const lines = src.map((l) => {
+        const o = { t: Math.max(0, Number(l && l.t) || 0), text: String((l && l.text) || '') };
+        if (l && Array.isArray(l.words) && l.words.length) {
+          o.words = l.words.map((w) => ({ t: Math.max(0, Number(w && w.t) || 0), d: Math.max(0, Number(w && w.d) || 0), w: String((w && w.w) || '') }));
+        }
+        return o;
+      }).sort((a, b) => a.t - b.t);
+      if (!lines.length) return { ok: false, error: '歌词至少要有 1 行' };
+      const fmt = (sec) => {
+        const m = Math.floor(sec / 60);
+        const s = (sec - m * 60).toFixed(2).padStart(5, '0');
+        return '[' + String(m).padStart(2, '0') + ':' + s + ']';
+      };
+      const text = lines.map((l) => fmt(l.t) + l.text).join('\r\n') + '\r\n';
+      meta.lrc = lines;
+      meta.lrcSource = 'editor';
+      fs.writeFileSync(path.join(dir, 'lyrics.lrc'), text, 'utf8');
+      writeMeta(dir, meta);
+      return { ok: true, lrc: lines, path: path.join(dir, 'lyrics.lrc') };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+
   // ---------- 预处理：UVR 分离 + RVC 转换 ----------
   function rvcBusy() {
     try { return !!(ctx.isGpuBusy && ctx.isGpuBusy()); } catch (_) { return false; }
@@ -502,6 +531,15 @@ module.exports = function setupSing(ctx) {
       args.push('-filter_complex', filt, '-map', '[out]', '-ar', '44100', '-ac', '2', out);
       const r = await runProc(ff, args, {});
       if (r.code !== 0 || !exists(out)) return { ok: false, error: '混音导出失败：' + String(r.err || '').slice(-200) };
+      try {
+        const fd = fs.openSync(out, 'r');
+        const hb = Buffer.alloc(12);
+        fs.readSync(fd, hb, 0, 12, 0);
+        fs.closeSync(fd);
+        const sig = hb.toString('latin1', 0, 4);
+        const okSig = (sig === 'RIFF' && hb.toString('latin1', 8, 12) === 'WAVE') || sig === 'ID3' || sig === 'fLaC' || sig === 'OggS' || (hb[0] === 0xFF && (hb[1] & 0xE0) === 0xE0);
+        if (!okSig) { try { fs.unlinkSync(out); } catch (_) {} return { ok: false, error: '输出音频文件头无效（导出失败）' }; }
+      } catch (_) {}
       slog('导出混音 ' + out);
       try { notifyDone && notifyDone('K歌导出完成', path.basename(out)); } catch (_) {}
       return { ok: true, path: out };
@@ -545,74 +583,124 @@ module.exports = function setupSing(ctx) {
     });
   }
 
+  async function fetchRetry(url, headers, tries, timeoutMs) {
+    let last = '请求失败';
+    const n = Math.max(1, tries || 2);
+    for (let i = 0; i < n; i += 1) {
+      try {
+        const r = await httpGetText(url, headers || {}, timeoutMs || 8000);
+        if (r && r.ok) return r;
+        last = 'HTTP ' + ((r && r.status) || '') + (r && r.error ? (' ' + r.error) : '');
+      } catch (e) { last = String((e && e.message) || e); }
+      if (i < n - 1) await new Promise((res) => setTimeout(res, 350));
+    }
+    return { ok: false, error: last };
+  }
+  function titleMatchScore(title, kw) {
+    const norm = (s) => String(s || '').toLowerCase().replace(/[\s\-_()（）\[\]【】·,.，。'"“”]/g, '');
+    const t = norm(title);
+    const k = norm(kw);
+    if (!t || !k) return 0;
+    if (t === k) return 100;
+    if (t.startsWith(k)) return 85;
+    if (t.includes(k)) return 65;
+    const tokens = String(kw || '').toLowerCase().split(/\s+/).filter(Boolean);
+    let hit = 0;
+    for (const tk of tokens) if (t.includes(norm(tk))) hit += 1;
+    return tokens.length ? Math.round((hit / tokens.length) * 50) : 0;
+  }
   ipcMain.handle('sing:searchLrc', async (_e, payload) => {
     const kw = String((payload && payload.keyword) || '').trim();
-    if (!kw) return { ok: false, error: '请输入歌名' };
+    if (!kw) return { ok: false, error: '请输入歌名或歌手' };
     const want = ['auto', 'netease', 'kugou'].includes(payload && payload.provider) ? payload.provider : 'auto';
-    // 网易云音乐（公开搜索接口）
+    const tries = 2;
+    const tried = [];
+    const items = [];
     if (want === 'auto' || want === 'netease') {
       try {
-        const r = await httpGetText('https://music.163.com/api/search/get/web?s=' + encodeURIComponent(kw) + '&type=1&limit=8', { Referer: 'https://music.163.com/' });
+        const r = await fetchRetry('https://music.163.com/api/search/get/web?s=' + encodeURIComponent(kw) + '&type=1&limit=8', { Referer: 'https://music.163.com/' }, tries, 8000);
+        tried.push('网易云(重试' + tries + '次' + (r.ok ? '成功' : '失败') + ')');
         if (r.ok) {
           const j = JSON.parse(r.data);
           const list = (j.result && j.result.songs) || [];
-          if (list.length) {
-            return {
-              ok: true, provider: 'netease',
-              items: list.map((s) => ({ id: String(s.id), title: s.name, artist: (s.artists || []).map((a) => a.name).join(' / ') }))
-            };
+          for (const s of list) {
+            const title = s.name || '';
+            items.push({ id: String(s.id), title, artist: (s.artists || []).map((a) => a.name).join(' / '), provider: 'netease', krc: false, match: titleMatchScore(title, kw) });
           }
         }
-      } catch (err) { /* 继续尝试下一个源 */ }
+      } catch (e) { tried.push('网易云(异常)'); }
     }
-    // 酷狗（公开搜索接口，作为兜底）
-    if (want === 'auto' || want === 'kugou') {
+    if ((want === 'auto' && !items.length) || want === 'kugou') {
       try {
-        const r2 = await httpGetText('https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(kw) + '&page=1&pagesize=8&showtype=1', {});
+        const r2 = await fetchRetry('https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(kw) + '&page=1&pagesize=8&showtype=1', {}, tries, 8000);
+        tried.push('酷狗(重试' + tries + '次' + (r2.ok ? '成功' : '失败') + ')');
         if (r2.ok) {
           const j2 = JSON.parse(r2.data);
           const list2 = (j2.data && j2.data.info) || [];
-          if (list2.length) {
-            return {
-              ok: true, provider: 'kugou',
-              items: list2.map((s) => ({ id: s.hash, title: s.songname, artist: s.singername, keyword: kw }))
-            };
+          for (const s of list2) {
+            const title = s.songname || '';
+            const artist = s.singername || '';
+            items.push({ id: s.hash, title, artist, keyword: kw, provider: 'kugou', krc: true, match: titleMatchScore(title + ' ' + artist, kw) });
           }
         }
-      } catch (err) { /* ignore */ }
+      } catch (e) { tried.push('酷狗(异常)'); }
     }
-    return { ok: false, error: '联网搜词失败（网络不通或接口变了），可以手动粘贴 LRC 歌词' };
+    if (items.length) {
+      items.sort((a, b) => (b.match - a.match) || ((b.krc ? 1 : 0) - (a.krc ? 1 : 0)));
+      return { ok: true, provider: items[0].provider, items, tried, keyword: kw };
+    }
+    return { ok: false, error: '联网搜词失败（已尝试：' + tried.join('、') + '），可手动粘贴 LRC 或导入 .lrc / .krc 文件', tried };
   });
 
   ipcMain.handle('sing:fetchLrc', async (_e, payload) => {
-    try {
-      const provider = String((payload && payload.provider) || 'netease');
-      const id = String((payload && payload.id) || '');
-      if (!id) return { ok: false, error: '缺少歌曲 id' };
-      if (provider === 'netease') {
-        const r = await httpGetText('https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=1&kv=1&tv=-1', { Referer: 'https://music.163.com/' });
-        if (!r.ok) return { ok: false, error: '获取歌词失败' };
+    const provider = String((payload && payload.provider) || 'netease');
+    const id = String((payload && payload.id) || '');
+    if (!id) return { ok: false, error: '缺少歌曲 id' };
+    const tries = 2;
+    const tried = [];
+    if (provider === 'netease') {
+      const r = await fetchRetry('https://music.163.com/api/song/lyric?id=' + encodeURIComponent(id) + '&lv=1&kv=1&tv=-1', { Referer: 'https://music.163.com/' }, tries, 8000);
+      tried.push('网易云(重试' + tries + '次' + (r.ok ? '成功' : '失败') + ')');
+      if (!r.ok) return { ok: false, error: '获取歌词失败（' + tried.join('、') + '），可手动粘贴 LRC', tried };
+      try {
         const j = JSON.parse(r.data);
         const text = (j.lrc && j.lrc.lyric) || '';
-        if (!String(text).trim()) return { ok: false, error: '这首歌没有歌词' };
-        return { ok: true, text, lines: parseLrc(text) };
-      }
-      if (provider === 'kugou') {
-        const kw = String((payload && payload.keyword) || '');
-        const r = await httpGetText('https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=' + encodeURIComponent(kw) + '&hash=' + encodeURIComponent(id) + '&duration=0', {});
-        if (!r.ok) return { ok: false, error: '获取歌词失败' };
+        if (!String(text).trim()) return { ok: false, error: '这首歌没有歌词（' + tried.join('、') + '），可换一个来源或手动粘贴', tried };
+        return { ok: true, text, lines: parseLrc(text), krc: false, provider: 'netease', tried };
+      } catch (e) { return { ok: false, error: '获取歌词失败：返回格式异常，可手动粘贴 LRC', tried }; }
+    }
+    if (provider === 'kugou') {
+      const kw = String((payload && payload.keyword) || '');
+      const r = await fetchRetry('https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=' + encodeURIComponent(kw) + '&hash=' + encodeURIComponent(id) + '&duration=0', {}, tries, 8000);
+      tried.push('酷狗检索(重试' + tries + '次' + (r.ok ? '成功' : '失败') + ')');
+      if (!r.ok) return { ok: false, error: '获取歌词失败（' + tried.join('、') + '），可手动粘贴 LRC', tried };
+      try {
         const j = JSON.parse(r.data);
         const c = (j.candidates || [])[0];
-        if (!c) return { ok: false, error: '这首歌没有歌词' };
-        const r2 = await httpGetText('https://lyrics.kugou.com/download?ver=1&client=pc&id=' + encodeURIComponent(c.id) + '&accesskey=' + encodeURIComponent(c.accesskey) + '&fmt=lrc&charset=utf8', {});
-        if (!r2.ok) return { ok: false, error: '下载歌词失败' };
+        if (!c) return { ok: false, error: '这首歌没有歌词（' + tried.join('、') + '），可换一个来源或手动粘贴', tried };
+        // 优先逐字 KRC
+        try {
+          const rk = await fetchRetry('https://lyrics.kugou.com/download?ver=1&client=pc&id=' + encodeURIComponent(c.id) + '&accesskey=' + encodeURIComponent(c.accesskey) + '&fmt=krc&charset=utf8', {}, tries, 8000);
+          if (rk.ok) {
+            const jk = JSON.parse(rk.data);
+            const buf = Buffer.from(String(jk.content || ''), 'base64');
+            const lines = tryDecodeKrc(buf);
+            if (lines && lines.length) {
+              return { ok: true, krc: true, provider: 'kugou', lines, tried, text: lines.map((l) => l.text).join('\n') };
+            }
+          }
+        } catch (e) { /* 退回 LRC */ }
+        // 退回逐行 LRC
+        const r2 = await fetchRetry('https://lyrics.kugou.com/download?ver=1&client=pc&id=' + encodeURIComponent(c.id) + '&accesskey=' + encodeURIComponent(c.accesskey) + '&fmt=lrc&charset=utf8', {}, tries, 8000);
+        tried.push('酷狗歌词(重试' + tries + '次' + (r2.ok ? '成功' : '失败') + ')');
+        if (!r2.ok) return { ok: false, error: '下载歌词失败（' + tried.join('、') + '），可手动粘贴 LRC', tried };
         const j2 = JSON.parse(r2.data);
         const text = Buffer.from(String(j2.content || ''), 'base64').toString('utf8');
-        if (!text.trim()) return { ok: false, error: '这首歌没有歌词' };
-        return { ok: true, text, lines: parseLrc(text) };
-      }
-      return { ok: false, error: '不支持的歌词源' };
-    } catch (err) { return { ok: false, error: '获取歌词失败：' + String(err && err.message || err) }; }
+        if (!text.trim()) return { ok: false, error: '这首歌没有歌词（' + tried.join('、') + '），可手动粘贴 LRC', tried };
+        return { ok: true, krc: false, provider: 'kugou', text, lines: parseLrc(text), tried };
+      } catch (e) { return { ok: false, error: '获取歌词失败：返回格式异常，可手动粘贴 LRC', tried }; }
+    }
+    return { ok: false, error: '不支持的歌词源（可用：网易云 / 酷狗）' };
   });
 
   ipcMain.handle('sing:cacheInfo', () => {
@@ -651,7 +739,7 @@ module.exports = function setupSing(ctx) {
   });
 
   // ---------- 本地媒体协议处理（wvmedia://sing/<id>/<file>、wvmedia://out/<file>） ----------
-  const MIME = { '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.m4a': 'audio/mp4' };
+  const MIME = { '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.flac': 'audio/flac', '.m4a': 'audio/mp4', '.svg': 'image/svg+xml', '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.json': 'application/json', '.lrc': 'text/plain; charset=utf-8' };
   function handleMedia(req) {
     try {
       const u = new URL(req.url);

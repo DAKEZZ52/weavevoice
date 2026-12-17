@@ -4,6 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const https = require('https');
 const http = require('http');
+const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 const BASE = 'https://www.modelscope.cn/models/XXXXRT/GPT-SoVITS-Pretrained/resolve/master';
@@ -64,29 +65,50 @@ function hasAllModels(root) {
   return missingItems(root).length === 0;
 }
 
+// 断点续传下载：先写 <dest>.part，中断后下次用 Range 续传；完成后重命名为 dest
 function followDownload(url, dest, onBytes) {
   return new Promise((resolve, reject) => {
+    const part = dest + '.part';
+    let start = 0;
+    try { if (fs.existsSync(part)) { const st = fs.statSync(part); if (st.size > 0) start = st.size; } } catch (_) {}
     let redirects = 0;
-
     const go = (u) => {
       const client = u.startsWith('https:') ? https : http;
-      const req = client.get(u, { headers: { 'User-Agent': 'GPT-SoVITS-Desktop' } }, (res) => {
+      const headers = { 'User-Agent': 'GPT-SoVITS-Desktop' };
+      if (start > 0) headers.Range = 'bytes=' + start + '-';
+      const req = client.get(u, { headers }, (res) => {
         if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           redirects += 1;
           res.resume();
           if (redirects > 6) return reject(new Error('重定向过多'));
           return go(new URL(res.headers.location, u).toString());
         }
-        if (res.statusCode !== 200) {
+        if (res.statusCode === 416) {
+          res.resume();
+          try { fs.unlinkSync(part); } catch (_) {}
+          start = 0;
+          return go(u);
+        }
+        if (res.statusCode !== 200 && res.statusCode !== 206) {
           res.resume();
           return reject(new Error('HTTP ' + res.statusCode + ' ' + u));
         }
-        const out = fs.createWriteStream(dest);
-        res.on('data', (chunk) => onBytes(chunk.length));
-        res.pipe(out);
-        out.on('finish', () => out.close(() => resolve(true)));
-        out.on('error', reject);
+        if (res.statusCode === 200) {
+          start = 0;
+          try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {}
+        }
+        const out = fs.createWriteStream(part, { flags: start > 0 ? 'a' : 'w' });
+        res.on('data', (chunk) => { if (onBytes) onBytes(chunk.length); });
         res.on('error', reject);
+        res.pipe(out);
+        out.on('finish', () => out.close(() => {
+          try {
+            if (res.complete === false) return reject(new Error('连接中断（保留 .part 可续传）'));
+            fs.renameSync(part, dest);
+            resolve(true);
+          } catch (e) { reject(e); }
+        }));
+        out.on('error', reject);
       });
       req.on('error', reject);
       req.setTimeout(60000, () => req.destroy(new Error('下载超时')));
@@ -94,6 +116,65 @@ function followDownload(url, dest, onBytes) {
 
     go(url);
   });
+}
+
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    try {
+      const h = crypto.createHash('sha256');
+      const s = fs.createReadStream(file);
+      s.on('data', (d) => h.update(d));
+      s.on('end', () => resolve(h.digest('hex').toLowerCase()));
+      s.on('error', reject);
+    } catch (e) { reject(e); }
+  });
+}
+
+// 解析 SHA256SUMS（支持 "hash  filename" 与 "SHA256 (filename) = hash" 两种格式）
+function parseSums(text) {
+  const map = {};
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    let m = /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line);
+    if (m) { map[m[2].trim()] = m[1].toLowerCase(); continue; }
+    m = /^SHA256\s*\((.+)\)\s*=\s*([a-fA-F0-9]{64})/i.exec(line);
+    if (m) map[m[1].trim()] = m[2].toLowerCase();
+  }
+  return map;
+}
+
+function fetchText(url, timeoutMs) {
+  return new Promise((resolve) => {
+    const go = (u, depth) => {
+      let req;
+      try {
+        const client = u.startsWith('https:') ? https : http;
+        req = client.get(u, { headers: { 'User-Agent': 'GPT-SoVITS-Desktop' } }, (res) => {
+          if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && depth < 6) {
+            res.resume();
+            return go(new URL(res.headers.location, u).toString(), depth + 1);
+          }
+          if (res.statusCode !== 200) { res.resume(); return resolve({ ok: false }); }
+          let data = '';
+          res.setEncoding('utf8');
+          res.on('data', (c) => { data += c; });
+          res.on('end', () => resolve({ ok: true, text: data }));
+        });
+        req.setTimeout(timeoutMs || 8000, () => req.destroy());
+        req.on('error', () => resolve({ ok: false }));
+      } catch (_) { resolve({ ok: false }); }
+    };
+    go(url, 0);
+  });
+}
+
+function checkDisk(dir, needBytes) {
+  try {
+    const st = fs.statfsSync(dir);
+    const free = st.bavail * st.bsize;
+    return { ok: free >= needBytes, free, need: needBytes };
+  } catch (_) { return { ok: true, free: 0, need: needBytes }; }
 }
 
 function extract(archive, dest) {
@@ -138,6 +219,18 @@ async function ensureModels(root, hooks = {}) {
   const downloads = path.join(root, '.downloads');
   fs.mkdirSync(downloads, { recursive: true });
 
+  // 有 SHA256SUMS 就按文件名校验哈希，否则只校验文件大小
+  let sums = null;
+  try {
+    const s1 = await fetchText(BASE + '/SHA256SUMS', 6000);
+    sums = s1.ok ? parseSums(s1.text) : {};
+    if (!Object.keys(sums).length) {
+      const s2 = await fetchText(BASE + '/SHA256SUMS.txt', 6000);
+      if (s2.ok) sums = parseSums(s2.text);
+    }
+    if (Object.keys(sums).length) onLog('已获取校验清单 SHA256SUMS（' + Object.keys(sums).length + ' 项）');
+  } catch (_) { sums = {}; }
+
   for (let i = 0; i < items.length; i += 1) {
     const it = items[i];
     onPhase({ phase: 'downloading', item: it.label, index: i + 1, count: items.length });
@@ -164,13 +257,23 @@ async function ensureModels(root, hooks = {}) {
     let ok = false;
     for (let attempt = 1; attempt <= 3 && !ok; attempt += 1) {
       try {
-        if (fs.existsSync(archive)) fs.unlinkSync(archive);
         await followDownload(it.url, archive, onBytes);
         const size = fs.statSync(archive).size;
-        if (size < it.size * 0.98) throw new Error('文件不完整: ' + size);
+        const expectSha = sums && sums[it.name];
+        if (expectSha) {
+          const got = await sha256File(archive);
+          if (got !== expectSha) throw new Error('哈希校验失败（SHA256 不匹配）');
+        } else {
+          if (size < it.size * 0.98) throw new Error('文件不完整: ' + size);
+          if (Math.abs(size - it.size) > Math.max(1048576, it.size * 0.02)) throw new Error('文件大小与预期不符: ' + size + ' / ' + it.size);
+        }
+        onLog('校验通过: ' + it.name + (expectSha ? '（SHA256）' : '（大小）'));
         ok = true;
       } catch (err) {
         onLog('第 ' + attempt + ' 次失败: ' + (err.message || err));
+        const hard = /哈希校验失败|大小与预期不符|不完整/.test(String(err && err.message || err));
+        try { if (fs.existsSync(archive)) fs.unlinkSync(archive); } catch (_) {}
+        if (hard) { try { if (fs.existsSync(archive + '.part')) fs.unlinkSync(archive + '.part'); } catch (_) {} }
         const got = fs.existsSync(archive) ? fs.statSync(archive).size : 0;
         doneBytes = baseDone + got;
         if (attempt === 3) throw err;
@@ -182,6 +285,7 @@ async function ensureModels(root, hooks = {}) {
     onPhase({ phase: 'extracting', item: it.label });
     onLog('解压 ' + it.name);
     await extract(archive, path.join(root, it.extractTo));
+    if (!exists(root, it.marker)) throw new Error('解压校验失败：缺少 ' + it.marker + '（压缩包可能损坏，请重试）');
     try { fs.unlinkSync(archive); } catch (_) {}
   }
 
@@ -202,4 +306,4 @@ async function ensureModels(root, hooks = {}) {
   return true;
 }
 
-module.exports = { ensureModels, hasAllModels, missingItems, ITEMS };
+module.exports = { ensureModels, hasAllModels, missingItems, ITEMS, sha256File, parseSums, checkDisk, followDownload, fetchText };

@@ -360,7 +360,25 @@ module.exports = function setupSingMic(ctx) {
         p.on('close', (code) => resolve({ code, err }));
       });
       if (r.code !== 0 || !fs.existsSync(out)) return { ok: false, error: '导出失败：' + String(r.err || '').slice(-200) };
+      if (!audioHeaderValid(out)) { try { fs.unlinkSync(out); } catch (_) {} return { ok: false, error: '输出音频文件头无效（渲染可能失败），已删除坏文件' }; }
       return { ok: true, path: out, name: path.basename(out) };
     } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   });
 };
+
+// 音频文件头校验：RIFF/WAVE、fLaC、OggS、ID3/MP3 帧、ftyp(m4a/mp4)
+function audioHeaderValid(file) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    const buf = Buffer.alloc(12);
+    const n = fs.readSync(fd, buf, 0, 12, 0);
+    fs.closeSync(fd);
+    if (n < 4) return false;
+    const sig = buf.toString('latin1', 0, 4);
+    if (sig === 'RIFF' && buf.toString('latin1', 8, 12) === 'WAVE') return true;
+    if (sig === 'fLaC' || sig === 'OggS' || sig === 'ID3') return true;
+    if (buf[0] === 0xFF && (buf[1] & 0xE0) === 0xE0) return true;
+    if (buf.toString('latin1', 4, 8) === 'ftyp') return true;
+    return false;
+  } catch (_) { return false; }
+}

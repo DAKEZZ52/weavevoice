@@ -56,6 +56,7 @@ module.exports = function setupProjects(ctx) {
       }
     }
     meta.current = versions.current;
+    meta.version = versions.current;
     meta.assets = assets;
     meta.versionCount = versions.list.length;
     meta.updatedAt = nowIso();
@@ -70,6 +71,12 @@ module.exports = function setupProjects(ctx) {
     return {
       id: meta.id,
       name: meta.name || meta.id,
+      title: meta.title || meta.name || meta.id,
+      voice: meta.voice || '',
+      key: meta.key || '',
+      duration: Number(meta.duration) || 0,
+      favorite: !!meta.favorite,
+      cover: meta.cover || '',
       createdAt: meta.createdAt || '',
       updatedAt: meta.updatedAt || '',
       current: versions.current,
@@ -79,6 +86,56 @@ module.exports = function setupProjects(ctx) {
       quality: readJson(path.join(dir, 'quality_report.json'), null),
       dir
     };
+  }
+
+  // 本地封面色卡（歌名首字 + 音色色卡），不依赖网络
+  function makeCoverSvg(title, voice) {
+    const palettes = [['#ee7a33', '#f9d9c0'], ['#3b7ea1', '#cfe8f3'], ['#5b8c5a', '#dcefd8'], ['#8a5fb3', '#ead9f7'], ['#b3543f', '#f6d6cc'], ['#2f6f6b', '#cdeae7']];
+    let h = 0;
+    const s = String((voice || '') + '|' + (title || ''));
+    for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    const pal = palettes[h % palettes.length];
+    const ch = String(title || '未').trim().slice(0, 1) || '未';
+    const esc = (x) => String(x || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    return '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="0 0 320 320">' +
+      '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="' + pal[0] + '"/><stop offset="1" stop-color="' + pal[1] + '"/></linearGradient></defs>' +
+      '<rect width="320" height="320" rx="28" fill="url(#g)"/>' +
+      '<circle cx="260" cy="60" r="90" fill="#ffffff" fill-opacity="0.12"/>' +
+      '<text x="160" y="192" text-anchor="middle" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="140" font-weight="700" fill="#ffffff" fill-opacity="0.95">' + esc(ch) + '</text>' +
+      '<text x="24" y="296" font-family="Microsoft YaHei, Segoe UI, sans-serif" font-size="18" fill="#ffffff" fill-opacity="0.85">' + esc(String(title || '').slice(0, 14)) + (voice ? ' · ' + esc(voice) : '') + '</text>' +
+      '</svg>';
+  }
+
+  // 读 wav 头算时长（秒）；非 wav 返回 0
+  function wavDuration(file) {
+    try {
+      if (!file || !fs.existsSync(file)) return 0;
+      const size = fs.statSync(file).size;
+      const fd = fs.openSync(file, 'r');
+      const head = Buffer.alloc(12);
+      fs.readSync(fd, head, 0, 12, 0);
+      if (head.toString('latin1', 0, 4) !== 'RIFF' || head.toString('latin1', 8, 12) !== 'WAVE') { fs.closeSync(fd); return 0; }
+      let off = 12; let byteRate = 0; let dataSize = 0;
+      while (off + 8 <= size) {
+        const fh = Buffer.alloc(8);
+        fs.readSync(fd, fh, 0, 8, off);
+        const id = fh.toString('latin1', 0, 4);
+        const csize = fh.readUInt32LE(4);
+        if (id === 'fmt ') {
+          const b = Buffer.alloc(Math.min(csize, 40));
+          fs.readSync(fd, b, 0, b.length, off + 8);
+          if (b.length >= 16) byteRate = b.readUInt32LE(8);
+        } else if (id === 'data') {
+          dataSize = Math.min(csize, size - off - 8);
+          break;
+        }
+        off += 8 + csize + (csize % 2);
+        if (csize === 0) break;
+      }
+      fs.closeSync(fd);
+      if (byteRate > 0 && dataSize > 0) return Math.round((dataSize / byteRate) * 100) / 100;
+      return 0;
+    } catch (_) { return 0; }
   }
 
   // 新版本：继承当前版本资产，按 files 覆盖/新增 { TYPE: 文件路径 }
@@ -150,7 +207,15 @@ module.exports = function setupProjects(ctx) {
     }
     if (o.audioPath && fs.existsSync(o.audioPath)) files[o.audioRole || 'SOURCE_VOCAL'] = o.audioPath;
     if (o.files) for (const k of Object.keys(o.files)) { if (ASSET_TYPES.includes(k) && o.files[k] && fs.existsSync(o.files[k])) files[k] = o.files[k]; }
-    const meta = { id, name, createdAt: nowIso(), updatedAt: nowIso() };
+    const title = String(o.title || name).slice(0, 80);
+    const voice = String(o.voice || '').slice(0, 60);
+    const key = String(o.key || '—').slice(0, 24);
+    let duration = Number(o.duration) || 0;
+    if (!duration) duration = wavDuration(files.SOURCE_VOCAL) || wavDuration(files.AI_VOCAL) || wavDuration(o.sourcePath || '');
+    let resDuration = Number(o.resultDuration) || 0;
+    if (!resDuration) resDuration = wavDuration(o.sourcePath || '') || wavDuration(files.INSTRUMENTAL) || duration;
+    try { fs.writeFileSync(path.join(dir, 'cover.svg'), makeCoverSvg(title, voice), 'utf8'); } catch (_) {}
+    const meta = { id, name, title, voice, key, duration, favorite: !!o.favorite, cover: 'cover.svg', createdAt: nowIso(), updatedAt: nowIso() };
     writeJson(path.join(dir, 'metadata.json'), meta);
     saveVersions(dir, { current: '', list: [] });
     createVersion(dir, { label: '初始版本', files });
@@ -269,6 +334,15 @@ module.exports = function setupProjects(ctx) {
           } else resolve();
         });
       });
+      try {
+        const fd = fs.openSync(out, 'r');
+        const hb = Buffer.alloc(12);
+        fs.readSync(fd, hb, 0, 12, 0);
+        fs.closeSync(fd);
+        const sig = hb.toString('latin1', 0, 4);
+        const okSig = (sig === 'RIFF' && hb.toString('latin1', 8, 12) === 'WAVE') || sig === 'ID3' || sig === 'fLaC' || sig === 'OggS';
+        if (!okSig) throw taskError('INFERENCE_FAILED', '输出音频文件头无效（混音渲染失败）');
+      } catch (e) { if (e && e.taskCode) throw e; throw taskError('INFERENCE_FAILED', '无法读取混音输出文件'); }
       task.progress = 90; persistAndSend(task);
       const v = createVersion(dir, { label: p.label || '混音成品', files: { RESULT_AUDIO: out } });
       try { fs.unlinkSync(out); } catch (_) {}
@@ -407,6 +481,18 @@ module.exports = function setupProjects(ctx) {
       // 允许传外部文件路径；也允许传现有 sing 缓存文件
       const v = createVersion(dir, { label: (payload && payload.label) || '重做', files });
       return { ok: true, project: summarize(dir), version: v };
+    } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+  });
+  ipcMain.handle('projects:favorite', (_e, payload) => {
+    try {
+      const dir = projDir(payload && payload.id);
+      const metaPath = path.join(dir, 'metadata.json');
+      const meta = readJson(metaPath, null);
+      if (!meta) return { ok: false, error: '项目不存在' };
+      meta.favorite = !!(payload && payload.favorite);
+      meta.updatedAt = nowIso();
+      writeJson(metaPath, meta);
+      return { ok: true, project: summarize(dir) };
     } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
   ipcMain.handle('projects:switchVersion', (_e, payload) => {

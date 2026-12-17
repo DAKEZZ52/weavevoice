@@ -1,8 +1,11 @@
 <script setup>
 import Slider from '../components/Slider.vue';
+import EmptyState from '../components/EmptyState.vue';
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { audioState, loadAudioState, refreshAudioDevices, saveAudioSettings, applySinkId, bufferLabel, estimateLatencyMs, isBluetooth } from '../audio';
 import { openMic } from '../audio/mic.js';
+import { audioStats } from '../audio/stats.js';
+import { cacheStamp, stampCache, cacheLabel } from '../cacheInfo.js';
 
 defineProps({ ready: { type: Boolean, default: false } });
 
@@ -46,6 +49,28 @@ const searchProvider = ref('');
 const lrcProvider = ref('auto');
 watch(lrcProvider, (v) => { try { window.api.configSet({ singLrcProvider: v }); } catch (_) {} });
 const audioNote = ref('');
+// 缓存同步时间（本地展示用）
+const songsSyncAt = ref('');
+const historySyncAt = ref('');
+// 歌词编辑器
+const lyricEditOpen = ref(false);
+const lyricDraft = ref([]);
+const lyricEditMsg = ref('');
+const lyricSaving = ref(false);
+// 本地搜歌过滤（离线）
+const songQuery = ref('');
+const filteredSongs = computed(() => {
+  const q = String(songQuery.value || '').trim().toLowerCase();
+  if (!q) return songs.value;
+  return songs.value.filter((s) => String(s.name || s.id || '').toLowerCase().includes(q));
+});
+const searchTried = ref([]);
+// 环境检查（启动前依赖：Python 包 / 模型 / RVC / 音源插件）
+const envCheck = ref(null);
+const envProblems = computed(() => ((envCheck.value && envCheck.value.checks) || []).filter((c) => !c.ok));
+// 音频引擎健壮性：跟随门限 / 看门狗计数
+const followGate = ref(1);
+const watchdogCount = ref(0);
 // 智能变调推荐（歌曲人声 vs 音色声域）
 const pitchAdvice = ref(null);
 const pitchShift = ref(0);
@@ -172,6 +197,10 @@ const beatTip = ref('');
 const exportMsg = ref('');
 const pitchCv = ref(null);
 let mic = null;
+let lastPitchAt = 0;
+let wdBusy = false;
+let lastMonAt = 0;
+let lastStatsAt = 0;
 let recId = '';
 let recTimer = null;
 let recStartAt = 0;
@@ -225,7 +254,7 @@ function fmtHist(ts) {
 async function loadHistory() {
   try {
     const r = await window.api.singHistory();
-    if (r && r.ok) history.value = r.items || [];
+    if (r && r.ok) { history.value = r.items || []; stampCache('history'); historySyncAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false }); }
   } catch (_) {}
 }
 async function toggleHist() {
@@ -352,8 +381,55 @@ function drawPitch() {
 function pitchLoop() {
   pitchRaf = requestAnimationFrame(pitchLoop);
   if (!micMode.value) return;
-  if (micOn.value) drawPitch();
+  const now = performance.now();
+  if (micOn.value) {
+    drawPitch();
+    if (now - lastMonAt > 120) { lastMonAt = now; updateMonitor(); }
+    if (now - lastStatsAt > 400) {
+      lastStatsAt = now;
+      try {
+        const st = (mic && mic.getStats && mic.getStats()) || {};
+        audioStats.latencyMs = st.latencyMs || 0;
+        audioStats.sampleRate = st.sampleRate || 0;
+        audioStats.frames = st.frames || 0;
+        audioStats.dropped = st.dropped || 0;
+        audioStats.level = liveRms.value || 0;
+        audioStats.watchdog = watchdogCount.value;
+        audioStats.ctxState = st.ctxState || '';
+        audioStats.updatedAt = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      } catch (_) {}
+    }
+    watchdogCheck();
+  }
   if (playing.value) updateBeat();
+}
+// 音频线程看门狗：2.5s 没收到 pitch 帧就尝试恢复（暂停 context → resume；否则重建采集链路；录音中不打断）
+async function watchdogCheck() {
+  if (!mic || !micOn.value || wdBusy) return;
+  const now = performance.now();
+  if (!lastPitchAt || now - lastPitchAt < 2500) return;
+  wdBusy = true;
+  watchdogCount.value += 1;
+  try { window.api.diagLog && window.api.diagLog({ subsystem: 'audio', message: '音频线程 2.5s 无响应，看门狗恢复 #' + watchdogCount.value }); } catch (_) {}
+  try {
+    const st = (mic.getStats && mic.getStats()) || {};
+    if (st.ctxState === 'suspended' && mic.ctx && mic.ctx.resume) {
+      await mic.ctx.resume();
+      lastPitchAt = performance.now();
+      wdBusy = false;
+      return;
+    }
+  } catch (_) {}
+  if (recId) { wdBusy = false; lastPitchAt = now; return; }
+  try { stopMic(); } catch (_) {}
+  const ok = await ensureMic();
+  if (ok) {
+    if (mic && mic.suspendInput) mic.suspendInput(false);
+    applyMix();
+    lastPitchAt = performance.now();
+    audioNote.value = '音频线程无响应，已自动恢复（第 ' + watchdogCount.value + ' 次）';
+  }
+  wdBusy = false;
 }
 
 async function ensureMic() {
@@ -366,10 +442,12 @@ async function ensureMic() {
       channels: Number(audioState.settings.inputChannels) || 1,
       monitor: !!audioState.settings.monitor,
       outputId: audioState.settings.outputId || '',
-      onPitch: (d) => { liveF0.value = d.f0 || 0; liveConf.value = d.conf || 0; liveRms.value = d.rms || 0; },
+      onPitch: (d) => { liveF0.value = d.f0 || 0; liveConf.value = d.conf || 0; liveRms.value = d.rms || 0; lastPitchAt = performance.now(); },
       onPcm: (samples) => { if (recId) window.api.singRecChunk({ recId, samples }); }
     });
     micOn.value = true;
+    lastPitchAt = performance.now();
+    if (mic && mic.suspendInput) mic.suspendInput(false);
     applyMix(); // 建立麦克风监听总线：按当前模式权重/自己/混响平滑设置
     const track = mic.stream.getAudioTracks()[0];
     if (track) track.addEventListener('ended', () => { micErr.value = '麦克风已断开'; stopMic(); finishRec(); });
@@ -682,16 +760,30 @@ function applyMix() {
   rampVolume(origEl, wOrig);
   rampVolume(instEl, wInst * (Number(bus.inst) || 0));
   rampVolume(aiEl, wAi * (Number(bus.ai) || 0));
-  // 「自己」与「混响」总线：走输入监听（设置 → 音频 → 输入监听 打开时生效）
-  if (mic && typeof mic.setMonitorLevels === 'function') {
-    const monitorOn = !!audioState.settings.monitor;
-    const selfW = (m === 'self' || m === 'duet') ? 1.0 : 0;
-    const selfVol = Math.max(0, Math.min(1, Number(bus.self) || 0));
-    const rev = Math.max(0, Math.min(1, Number(bus.reverb) || 0));
-    const dry = monitorOn ? Math.min(1, 0.6 * selfW * selfVol) : 0;
-    const wet = monitorOn ? Math.min(1, 0.7 * selfW * selfVol * rev) : 0;
-    mic.setMonitorLevels(dry, wet);
-  }
+  // 「自己」与「混响」总线：走输入监听（设置 → 音频 → 输入监听 打开时生效），带跟随门限
+  updateMonitor();
+}
+// 跟随门限：未进拍/无声时压低监听人声，进拍后恢复
+function computeFollowGate() {
+  if (!playing.value) return 0.2;
+  if (liveVoiced.value) return 1;
+  if (targetHzNow.value > 0) return 0.35;
+  return 0.25;
+}
+function updateMonitor() {
+  if (!mic || typeof mic.setMonitorLevels !== 'function') return;
+  const monitorOn = !!audioState.settings.monitor;
+  const m = mode.value;
+  const selfW = (m === 'self' || m === 'duet') ? 1.0 : 0;
+  const bus = mixBus.value;
+  const gate = computeFollowGate();
+  followGate.value = gate;
+  const selfVol = Math.max(0, Math.min(1, Number(bus.self) || 0));
+  const rev = Math.max(0, Math.min(1, Number(bus.reverb) || 0));
+  const base = monitorOn ? 0.6 * selfW * selfVol : 0;
+  const dry = base * gate;
+  const wet = monitorOn ? 0.7 * selfW * selfVol * rev * gate : 0;
+  try { mic.setMonitorLevels(dry, wet); } catch (_) {}
 }
 
 function applyRate() {
@@ -749,6 +841,7 @@ async function togglePlay() {
   if (playing.value) {
     origEl.pause(); instEl.pause(); aiEl.pause();
     playing.value = false;
+    if (mic && mic.suspendInput) mic.suspendInput(true);
     await finishRec();
     pushFloat();
     return;
@@ -756,6 +849,7 @@ async function togglePlay() {
   if (micMode.value) {
     ensureTarget();
     const ok = await ensureMic();
+    if (mic && mic.suspendInput) mic.suspendInput(false);
     if (ok) await startRec();
   }
   applyMix();
@@ -776,6 +870,11 @@ function seekTo(t) {
   const dur = duration.value || 0;
   const target = Math.max(0, Math.min(dur || t, Number(t) || 0));
   if (recId && Math.abs(target - (curTime.value || 0)) > 0.4) recLoopUsed = true;
+  // 跳转时短暂挂起麦克风输入，避免爆音
+  if (mic && mic.suspendInput && playing.value) {
+    mic.suspendInput(true);
+    setTimeout(() => { try { if (mic) mic.suspendInput(false); } catch (_) {} }, 70);
+  }
   const media = songToMedia(target);
   for (const el of [origEl, instEl, aiEl]) {
     if (!el.src) continue;
@@ -842,10 +941,12 @@ async function doSearch() {
   if (!searchKeyword.value.trim() || searchBusy.value) return;
   searchBusy.value = true;
   searchMsg.value = '搜索中…';
+  searchTried.value = [];
   try {
     const r = await window.api.singSearchLrc({ keyword: searchKeyword.value.trim(), provider: lrcProvider.value });
-    if (!r || !r.ok) { searchItems.value = []; searchMsg.value = (r && r.error) || '搜索失败'; }
-    else { searchItems.value = r.items || []; searchProvider.value = r.provider || ''; searchMsg.value = r.items && r.items.length ? '' : '没搜到，换个关键词试试'; }
+    if (r && Array.isArray(r.tried)) searchTried.value = r.tried;
+    if (!r || !r.ok) { searchItems.value = []; searchMsg.value = (r && r.error) || '搜索失败，可手动粘贴 LRC'; }
+    else { searchItems.value = r.items || []; searchProvider.value = r.provider || ''; searchMsg.value = r.items && r.items.length ? '' : '没搜到，换个关键词，或手动粘贴 LRC'; }
   } catch (e) { searchMsg.value = String(e.message || e); }
   finally { searchBusy.value = false; }
 }
@@ -853,13 +954,82 @@ async function useSearchItem(item) {
   if (!song.value) return;
   searchMsg.value = '正在取歌词…';
   try {
-    const r = await window.api.singFetchLrc({ provider: searchProvider.value, id: item.id, keyword: searchKeyword.value.trim() });
-    if (!r || !r.ok || !r.text) { searchMsg.value = (r && r.error) || '取歌词失败'; return; }
-    const w = await window.api.singSetLrc({ id: song.value.id, text: r.text });
+    const r = await window.api.singFetchLrc({ provider: item.provider || searchProvider.value, id: item.id, keyword: item.keyword || searchKeyword.value.trim() });
+    if (!r || !r.ok) { searchMsg.value = (r && r.error) || '取歌词失败，可手动粘贴 LRC'; return; }
+    let w = null;
+    if (r.krc && Array.isArray(r.lines) && r.lines.length) {
+      w = await window.api.singSetLrcLines({ id: song.value.id, lines: r.lines });
+    } else if (r.text) {
+      w = await window.api.singSetLrc({ id: song.value.id, text: r.text });
+    } else { searchMsg.value = '返回的歌词为空，可手动粘贴 LRC'; return; }
     if (!w || !w.ok) { searchMsg.value = (w && w.error) || '保存失败'; return; }
     searchOpen.value = false;
     await reloadSong();
+    targetF0.value = null;
+    score.value = null;
   } catch (e) { searchMsg.value = String(e.message || e); }
+}
+
+// ---- 歌词编辑器（改文本 / 逐行时间戳 ±ms 或拖动 / 整体偏移 / 保存 lyrics.lrc） ----
+function openLyricEditor() {
+  if (!song.value) return;
+  lyricEditMsg.value = '';
+  const lines = lrc.value || [];
+  lyricDraft.value = lines.length
+    ? lines.map((l) => ({ t: Number(l.t) || 0, text: String(l.text || '') }))
+    : [{ t: 0, text: '' }];
+  lyricEditOpen.value = true;
+}
+function addLyricDraft() {
+  const d = lyricDraft.value;
+  const lastT = d.length ? Number(d[d.length - 1].t) || 0 : 0;
+  const dur = duration.value || 0;
+  d.push({ t: Math.min(dur || (lastT + 3), lastT + 3), text: '' });
+}
+function removeLyricDraft(i) { lyricDraft.value.splice(i, 1); }
+function setLyricDraftTime(i, v) {
+  const sec = Math.max(0, Number(v) || 0);
+  lyricDraft.value[i].t = Math.round(sec * 1000) / 1000;
+}
+function nudgeLyricDraftTime(i, ms) {
+  const d = lyricDraft.value[i];
+  if (!d) return;
+  d.t = Math.max(0, Math.round((Number(d.t) + ms / 1000) * 1000) / 1000);
+}
+function shiftLyricDraft(ms) {
+  const delta = ms / 1000;
+  for (const l of lyricDraft.value) l.t = Math.max(0, Math.round((Number(l.t) + delta) * 1000) / 1000);
+}
+async function saveLyricDraft() {
+  if (!song.value || lyricSaving.value) return;
+  const lines = lyricDraft.value
+    .map((l) => ({ t: Math.max(0, Number(l.t) || 0), text: String(l.text || '').trim() }))
+    .filter((l) => l.text)
+    .sort((a, b) => a.t - b.t);
+  if (!lines.length) { lyricEditMsg.value = '至少保留一行非空歌词再保存'; return; }
+  lyricSaving.value = true;
+  lyricEditMsg.value = '';
+  try {
+    const r = await window.api.singSetLrcLines({ id: song.value.id, lines });
+    if (!r || !r.ok) { lyricEditMsg.value = (r && r.error) || '保存失败'; return; }
+    await reloadSong();
+    targetF0.value = null;
+    score.value = null;
+    lyricEditOpen.value = false;
+    exportMsg.value = '歌词已保存到 ' + (r.path || 'lyrics.lrc');
+  } catch (e) { lyricEditMsg.value = String(e.message || e); }
+  finally { lyricSaving.value = false; }
+}
+
+// ---- 环境检查（启动时） / 缓存时间戳 ----
+async function checkEnv() {
+  try {
+    const r = await window.api.envCheck();
+    if (r && r.ok) { envCheck.value = r; stampCache('envAt'); }
+  } catch (_) {}
+}
+function openSettingsForEnv() {
+  window.dispatchEvent(new CustomEvent('vs-open-settings', { detail: { section: 'env' } }));
 }
 
 // ---- 歌曲 ----
@@ -874,6 +1044,8 @@ async function refreshSongs() {
     const r = await window.api.singCacheInfo();
     if (r && r.ok) {
       songs.value = (r.items || []).filter((s) => s.hasSong);
+      stampCache('songs');
+      songsSyncAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false });
       if (currentId.value && !songs.value.some((s) => s.id === currentId.value)) currentId.value = '';
       return true;
     }
@@ -884,6 +1056,7 @@ async function refreshSongs() {
 async function loadSong(id) {
   if (!id) { song.value = null; return; }
   stopAudio();
+  stopMic(); // 切歌：挂起/释放上一首的麦克风输入，避免爆音与设备占用
   if (recId) { try { await window.api.singRecCancel({ recId }); } catch (_) {} recId = ''; }
   if (recTimer) { clearInterval(recTimer); recTimer = null; }
   recState.value = 'idle';
@@ -1045,6 +1218,7 @@ onMounted(async () => {
   } catch (_) {}
   await loadHistory();
   pitchLoop();
+  checkEnv();
   if (id && songs.value.some((s) => s.id === id)) currentId.value = id;
   else {
     const ready = songs.value.find((s) => s.ai && s.ai.length) || songs.value.find((s) => s.hasInst) || songs.value[0];
@@ -1084,13 +1258,16 @@ onUnmounted(() => {
           <span>{{ voiceName ? ('音色 ' + voiceName) : '还没有 AI 人声' }}</span>
           <span class="sep-dot">·</span>
           <span>{{ song.hasInst ? '已分离' : '未分离' }}</span>
+          <span class="sep-dot" v-if="songsSyncAt">·</span>
+          <span class="muted" v-if="songsSyncAt">歌曲缓存 · 上次同步 {{ songsSyncAt }}</span>
         </div>
         <div class="stage-meta" v-else>选择一首歌开始</div>
       </div>
       <div class="stage-top-actions">
+        <input class="inp song-search" v-model="songQuery" placeholder="搜歌…" title="在已准备的歌曲里按名字搜索（离线）" />
         <select class="sel" v-model="currentId" @change="loadSong(currentId)">
           <option value="">选择已准备的歌…</option>
-          <option v-for="s in songs" :key="s.id" :value="s.id">{{ s.name }} · {{ fmtTime(s.duration) }}</option>
+          <option v-for="s in filteredSongs" :key="s.id" :value="s.id">{{ s.name }} · {{ fmtTime(s.duration) }}</option>
         </select>
         <button class="btn" :disabled="importing || preparing" @click="importSong">{{ importing ? '导入中…' : '导入歌曲…' }}</button>
         <button class="btn" :disabled="!song || preparing" @click="prepareSong">{{ preparing ? '准备中…' : '准备 AI 人声' }}</button>
@@ -1107,6 +1284,7 @@ onUnmounted(() => {
       <button class="btn mini" :class="{ on: floatOpen }" @click="toggleFloat">{{ floatOpen ? '关闭悬浮歌词' : '悬浮歌词' }}</button>
       <button class="btn mini" v-if="floatOpen" @click="toggleFloatLock">{{ floatLocked ? '解锁悬浮' : '锁定悬浮' }}</button>
       <button class="btn mini" v-if="lrc.length" @click="pickLrc">换歌词</button>
+      <button class="btn mini" v-if="lrc.length" :disabled="!song" @click="openLyricEditor">编辑歌词</button>
       <div class="offset-box" title="歌词整体提前/延后（毫秒）：负数 = 提前">
         <span class="muted small">偏移</span>
         <button class="btn mini" @click="shiftOffset(-100)">−100</button>
@@ -1119,6 +1297,10 @@ onUnmounted(() => {
     <div class="stage-prep" v-if="preparing">{{ prepText }}</div>
     <div class="stage-prep" v-if="speedMsg">{{ speedMsg }}</div>
     <div class="stage-err" v-if="error">{{ error }}</div>
+    <div class="env-banner small" v-if="envProblems.length">
+      <b>环境检查：</b>{{ envProblems.map((c) => c.title + '（' + c.detail + '）').join('；') }}
+      <button class="btn mini" @click="openSettingsForEnv">去补齐 / 查看</button>
+    </div>
 
     <section class="pitch-panel" v-if="micMode && song">
       <canvas class="pitch-cv" ref="pitchCv" v-show="micOn"></canvas>
@@ -1156,15 +1338,12 @@ onUnmounted(() => {
           </span>
         </button>
       </div>
-      <div class="stage-empty" v-else>
-        <div class="empty-title">这首还没有歌词</div>
-        <div class="muted">可以导入 LRC、粘贴歌词，或者先不看词直接唱</div>
-        <div class="empty-actions">
-          <button class="btn primary" :disabled="!song" @click="pickLrc">选择歌词文件</button>
-          <button class="btn" :disabled="!song" @click="openPaste">粘贴歌词</button>
-          <button class="btn" :disabled="!song" @click="openSearch">联网搜词</button>
-        </div>
-      </div>
+      <EmptyState v-else title="这首还没有歌词" reason="可以导入 LRC / KRC 文件、粘贴 LRC、联网搜词，或者先不看词直接唱">
+        <button class="btn primary" :disabled="!song" @click="pickLrc">选择歌词文件</button>
+        <button class="btn" :disabled="!song" @click="openPaste">粘贴歌词</button>
+        <button class="btn" :disabled="!song" @click="openSearch">联网搜词</button>
+        <button class="btn" :disabled="!song" @click="openLyricEditor">手动写歌词</button>
+      </EmptyState>
     </main>
 
     <main class="stage-mid" v-else>
@@ -1209,7 +1388,7 @@ onUnmounted(() => {
 
     <section class="hist-card" v-if="histOpen">
       <div class="hist-head">
-        <span>最近跟唱</span>
+        <span>最近跟唱 <em class="muted small" style="font-style:normal;font-weight:400">离线数据{{ historySyncAt ? ' · 上次同步 ' + historySyncAt : '' }}</em></span>
         <button class="btn mini" @click="loadHistory">刷新</button>
         <button class="btn mini" :disabled="!history.length" @click="clearHistory">清空</button>
         <button class="btn mini" @click="histOpen = false">收起</button>
@@ -1297,6 +1476,39 @@ onUnmounted(() => {
       </div>
     </footer>
 
+    <!-- 歌词编辑器 -->
+    <div class="mask" v-if="lyricEditOpen" @click.self="lyricEditOpen = false">
+      <div class="dlg dlg-wide">
+        <div class="dlg-title">编辑歌词（保存到 lyrics.lrc）</div>
+        <div class="lyr-tools">
+          <span class="muted small">整体偏移</span>
+          <button class="btn mini" @click="shiftLyricDraft(-500)">−500ms</button>
+          <button class="btn mini" @click="shiftLyricDraft(-100)">−100ms</button>
+          <button class="btn mini" @click="shiftLyricDraft(100)">+100ms</button>
+          <button class="btn mini" @click="shiftLyricDraft(500)">+500ms</button>
+          <span class="muted small">共 {{ lyricDraft.length }} 行 · 时间戳单位秒，可拖动滑杆</span>
+        </div>
+        <div class="lyr-edit-list">
+          <div v-for="(l, i) in lyricDraft" :key="i" class="lyr-edit-row">
+            <span class="lyr-edit-idx mono">{{ i + 1 }}</span>
+            <input class="num lyr-time" type="number" min="0" step="0.05" :value="l.t" @input="setLyricDraftTime(i, $event.target.value)" title="时间戳（秒）" />
+            <input class="lyr-drag" type="range" min="0" :max="duration || 300" step="0.01" :value="l.t" @input="setLyricDraftTime(i, $event.target.value)" title="拖动调整时间" />
+            <button class="btn mini" @click="nudgeLyricDraftTime(i, -100)" title="提前 100ms">−100</button>
+            <button class="btn mini" @click="nudgeLyricDraftTime(i, 100)" title="延后 100ms">+100</button>
+            <input class="inp lyr-text-in" v-model="lyricDraft[i].text" placeholder="这一行歌词" />
+            <button class="btn mini" @click="removeLyricDraft(i)" title="删除这一行">删</button>
+          </div>
+        </div>
+        <div class="muted small" v-if="lyricEditMsg" style="color:var(--err)">{{ lyricEditMsg }}</div>
+        <div class="dlg-actions">
+          <button class="btn" @click="addLyricDraft">+ 添加一行</button>
+          <span style="flex:1"></span>
+          <button class="btn" @click="lyricEditOpen = false">取消</button>
+          <button class="btn primary" :disabled="lyricSaving" @click="saveLyricDraft">{{ lyricSaving ? '保存中…' : '保存歌词' }}</button>
+        </div>
+      </div>
+    </div>
+
     <!-- 粘贴歌词 -->
     <div class="mask" v-if="pasteOpen" @click.self="pasteOpen = false">
       <div class="dlg">
@@ -1322,14 +1534,19 @@ onUnmounted(() => {
           </select>
           <button class="btn primary" :disabled="searchBusy" @click="doSearch">{{ searchBusy ? '搜索中…' : '搜索' }}</button>
         </div>
+        <div class="muted small" v-if="searchProvider || searchTried.length">来源：{{ searchProvider || '—' }}<span v-if="searchTried.length"> · {{ searchTried.join(' / ') }}</span></div>
         <div class="muted small" v-if="searchMsg">{{ searchMsg }}</div>
         <div class="search-list" v-if="searchItems.length">
-          <button v-for="it in searchItems" :key="it.id" class="search-item" @click="useSearchItem(it)">
+          <button v-for="it in searchItems" :key="it.id + (it.provider || '')" class="search-item" @click="useSearchItem(it)">
             <span class="ellipsis">{{ it.title }}</span>
             <span class="muted small">{{ it.artist }}</span>
+            <span class="search-tag" v-if="it.krc" title="酷狗可提供逐字歌词">逐字KRC</span>
+            <span class="search-tag muted" v-if="it.match" title="标题匹配度">匹配 {{ it.match }}</span>
           </button>
         </div>
         <div class="dlg-actions">
+          <button class="btn" v-if="!searchItems.length && searchMsg && !searchBusy" @click="searchOpen = false; openPaste()">手动粘贴 LRC</button>
+          <button class="btn" v-if="!searchItems.length && searchMsg && !searchBusy" @click="searchOpen = false; pickLrc()">选择本地文件</button>
           <button class="btn" @click="searchOpen = false">关闭</button>
         </div>
       </div>
@@ -1482,7 +1699,21 @@ onUnmounted(() => {
 .muted { color: var(--muted); }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* 对话框 */
+/* 歌词编辑器 / 环境检查 / 搜词标签 */
+.env-banner { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 8px; margin-bottom: 6px; border: 1px solid var(--warn); border-radius: 6px; background: var(--panel); color: var(--warn); }
+.inp { flex: 1; min-width: 0; height: 26px; padding: 0 8px; border-radius: 5px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 12px; }
+.song-search { width: 110px; flex: 0 0 auto; height: 28px; }
+.search-tag { font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--accent-line); color: var(--accent); white-space: nowrap; flex: 0 0 auto; }
+.search-tag.muted { border-color: var(--line-soft); color: var(--muted); }
+.dlg-wide { width: 660px; }
+.lyr-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.lyr-edit-list { max-height: 300px; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-right: 2px; }
+.lyr-edit-row { display: flex; align-items: center; gap: 4px; }
+.lyr-edit-idx { width: 20px; text-align: right; font-size: 11px; color: var(--muted); flex: 0 0 auto; }
+.lyr-time { width: 56px; flex: 0 0 auto; height: 26px; }
+.lyr-drag { width: 86px; flex: 0 0 auto; }
+.lyr-text-in { flex: 1; min-width: 0; height: 26px; padding: 0 6px; font-size: 12px; }
+
 .mask { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: flex; align-items: center; justify-content: center; z-index: 60; }
 .dlg { width: 420px; max-width: 92vw; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
 .dlg-title { font-size: 14px; font-weight: 600; }

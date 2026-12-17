@@ -2,6 +2,7 @@
 import Slider from '../components/Slider.vue';
 import { uiState } from '../store';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { stampCache, cacheLabel } from '../cacheInfo.js';
 
 const props = defineProps({ ready: { type: Boolean, default: false } });
 
@@ -327,6 +328,7 @@ async function loadRvc() {
   try {
     const r = await window.api.rvcInfo();
     if (r) info.value = r;
+    stampCache('models');
     if (!model.value && r && r.models && r.models.length) model.value = r.models[0].path;
     if (!index.value && r && r.indices && r.indices.length) index.value = r.indices[0].path;
   } catch (_) {}
@@ -496,6 +498,7 @@ onUnmounted(() => {
         <select v-model="model" class="sel">
           <option v-for="m in (info.models || [])" :key="m.path" :value="m.path">{{ m.name }} · {{ m.sizeMB }}MB</option>
         </select>
+        <div class="muted small" style="margin-top:2px">{{ cacheLabel('models', '本地模型列表') }}</div>
         <label class="insp-label" style="margin-top:6px">检索索引</label>
         <select v-model="index" class="sel">
           <option value="">不使用索引</option>

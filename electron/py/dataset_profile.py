@@ -1,16 +1,24 @@
-﻿# -*- coding: utf-8 -*-
-"""训练素材体检：分析一段素材目录（或单个音频），给出时长 / 有声帧占比 / 噪声 / 音量 /
-音域 / 平均音高 / 音高稳定性 / 高音占比 / 总分与中文评价、建议。
-用法: python dataset_profile.py --input <目录或音频> [--max-seconds 180]
-输出一行 JSON（stdout），字段见文件末尾说明。
+# -*- coding: utf-8 -*-
+"""训练素材体检：递归扫描素材目录（或单个音频），支持 mp3/flac/m4a/ogg/opus/wma/aac 等；
+soundfile 读不了的格式用 ffmpeg / ffprobe 兜底解码与探测时长。
+分析时长 / 有声帧占比 / 噪声 / 音量 / 音域 / 平均音高 / 音高稳定性 / 高音占比 / 总分与中文评价、建议。
+用法: python dataset_profile.py --input <目录或音频> [--max-seconds 180] [--ffmpeg ffmpeg.exe]
+输出一行 JSON（stdout）。
 """
 import argparse
 import json
 import math
 import os
+import re
+import shutil
+import subprocess
 import sys
+import tempfile
+import time
 
-EXTS = ('.wav', '.mp3', '.flac', '.m4a', '.ogg', '.aac', '.wma')
+EXTS = ('.wav', '.mp3', '.flac', '.m4a', '.aac', '.ogg', '.oga', '.opus', '.wma', '.aif', '.aiff', '.ape', '.mka', '.mp4', '.webm', '.m4b')
+MAX_DEPTH = 6
+SKIP_DIRS = {'node_modules', '$recycle.bin', 'system volume information', '__macosx'}
 
 
 def emit(obj):
@@ -31,25 +39,180 @@ def clamp01(v):
     return max(0.0, min(1.0, v))
 
 
+def find_ffmpeg_tools(explicit_ffmpeg):
+    ffmpeg = explicit_ffmpeg if (explicit_ffmpeg and os.path.isfile(explicit_ffmpeg)) else None
+    if not ffmpeg:
+        envp = os.environ.get('WEAVEVOICE_FFMPEG') or ''
+        if envp and os.path.isfile(envp):
+            ffmpeg = envp
+    if not ffmpeg:
+        w = shutil.which('ffmpeg')
+        if w:
+            ffmpeg = w
+    if not ffmpeg:
+        try:
+            base = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(sys.executable))))
+            cand = os.path.join(base, 'runtime', 'ffmpeg.exe')
+            if os.path.isfile(cand):
+                ffmpeg = cand
+        except Exception:
+            pass
+    ffprobe = None
+    if ffmpeg:
+        sibling = os.path.join(os.path.dirname(ffmpeg), 'ffprobe.exe' if ffmpeg.lower().endswith('.exe') else 'ffprobe')
+        if os.path.isfile(sibling):
+            ffprobe = sibling
+    if not ffprobe:
+        w = shutil.which('ffprobe')
+        if w:
+            ffprobe = w
+    return ffmpeg, ffprobe
+
+
+def looks_like_audio(full, name):
+    if name.lower().endswith(EXTS):
+        return True
+    # 扩展名不认识时按文件头判断（有些歌曲缓存没有扩展名或扩展名奇怪）
+    try:
+        with open(full, 'rb') as f:
+            head = f.read(12)
+        if len(head) < 4:
+            return False
+        if head[:4] in (b'RIFF', b'fLaC', b'OggS'):
+            return True
+        if head[:3] == b'ID3':
+            return True
+        if head[4:8] == b'ftyp':
+            return True
+        if head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def collect_files(inp):
+    """递归收集音频文件（最多 6 层子目录），避免只扫顶层/一层导致“目录里明明有歌”却找不到。"""
     if os.path.isfile(inp):
         return [inp]
     out = []
-    if os.path.isdir(inp):
-        # 先看目录内，再看一层子目录（训练素材常带子文件夹）
-        for name in sorted(os.listdir(inp)):
-            full = os.path.join(inp, name)
-            if os.path.isfile(full) and name.lower().endswith(EXTS):
+    origin = os.path.abspath(inp)
+    for root, dirs, names in os.walk(inp):
+        try:
+            rel = os.path.relpath(root, origin)
+        except Exception:
+            rel = '.'
+        depth = 0 if rel == '.' else rel.count(os.sep) + 1
+        dirs[:] = [d for d in dirs if not d.startswith('.') and d.lower() not in SKIP_DIRS]
+        if depth >= MAX_DEPTH:
+            dirs[:] = []
+        for name in sorted(names):
+            full = os.path.join(root, name)
+            try:
+                if not os.path.isfile(full):
+                    continue
+            except Exception:
+                continue
+            if looks_like_audio(full, name):
                 out.append(full)
-        if not out:
-            for sub in sorted(os.listdir(inp)):
-                sd = os.path.join(inp, sub)
-                if os.path.isdir(sd):
-                    for name in sorted(os.listdir(sd)):
-                        full = os.path.join(sd, name)
-                        if os.path.isfile(full) and name.lower().endswith(EXTS):
-                            out.append(full)
+    out.sort()
     return out
+
+
+def ff_probe(path, ffprobe=None, ffmpeg=None):
+    """用 ffprobe / ffmpeg 探测时长与采样率，返回 (duration, samplerate) 或 None。"""
+    if ffprobe:
+        try:
+            r = subprocess.run(
+                [ffprobe, '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', path],
+                capture_output=True, text=True, timeout=20, encoding='utf-8', errors='replace')
+            if r.returncode == 0 and r.stdout:
+                j = json.loads(r.stdout)
+                dur = 0.0
+                try:
+                    dur = float((j.get('format') or {}).get('duration') or 0)
+                except Exception:
+                    dur = 0.0
+                sr = 0
+                for st in (j.get('streams') or []):
+                    if st.get('codec_type') == 'audio':
+                        try:
+                            sr = int(st.get('sample_rate') or 0)
+                        except Exception:
+                            sr = 0
+                        try:
+                            if dur <= 0:
+                                dur = float(st.get('duration') or 0)
+                        except Exception:
+                            pass
+                        break
+                if dur > 0:
+                    return (dur, sr)
+        except Exception:
+            pass
+    if ffmpeg:
+        try:
+            r = subprocess.run([ffmpeg, '-hide_banner', '-i', path], capture_output=True, text=True,
+                               timeout=20, encoding='utf-8', errors='replace')
+            txt = r.stderr or ''
+            m = re.search(r'Duration:\s*(\d+):(\d+):([\d.]+)', txt)
+            if m:
+                dur = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+                sm = re.search(r'(\d+)\s*Hz', txt)
+                sr = int(sm.group(1)) if sm else 0
+                if dur > 0:
+                    return (dur, sr)
+        except Exception:
+            pass
+    return None
+
+
+def decode_audio(path, dur, remain, ffmpeg=None):
+    """返回 22050Hz 单声道 float32 波形；librosa 失败时用 ffmpeg 转临时 wav 再读。"""
+    import numpy as np
+    target = 22050
+    lim = min(float(dur), float(remain) + 1.0) if dur and dur > 0 else None
+    tmp = ''
+    try:
+        import librosa
+        try:
+            y, _ = librosa.load(path, sr=target, mono=True, duration=lim)
+            if y is not None and y.size > 0:
+                return y.astype(np.float32)
+        except Exception:
+            pass
+        if ffmpeg:
+            fd, tmp = tempfile.mkstemp(prefix='wv_prof_', suffix='.wav')
+            os.close(fd)
+            cmd = [ffmpeg, '-v', 'error', '-y', '-i', path]
+            if lim:
+                cmd += ['-t', str(round(lim + 0.5, 2))]
+            cmd += ['-ac', '1', '-ar', str(target), '-f', 'wav', tmp]
+            r = subprocess.run(cmd, capture_output=True, timeout=120)
+            if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 44:
+                try:
+                    import soundfile as sf
+                    wav, _ = sf.read(tmp, dtype='float32')
+                    if wav.ndim > 1:
+                        wav = wav.mean(axis=1)
+                    if wav.size > 0:
+                        return wav.astype(np.float32)
+                except Exception:
+                    try:
+                        y, _ = librosa.load(tmp, sr=target, mono=True)
+                        if y is not None and y.size > 0:
+                            return y.astype(np.float32)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    finally:
+        if tmp:
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+    return None
 
 
 def main():
@@ -57,9 +220,10 @@ def main():
     ap.add_argument('--input', required=True)
     ap.add_argument('--max-seconds', type=float, default=180.0)
     ap.add_argument('--max-files', type=int, default=80)
+    ap.add_argument('--ffmpeg', default='')
     args = ap.parse_args()
 
-    t0 = __import__('time').time()
+    t0 = time.time()
     try:
         import numpy as np
         import soundfile as sf
@@ -68,23 +232,61 @@ def main():
         emit({'ok': False, 'error': '缺少依赖：' + repr(e)[:160]})
         return
 
+    ffmpeg, ffprobe = find_ffmpeg_tools(args.ffmpeg)
     files = collect_files(args.input)
     if not files:
-        emit({'ok': False, 'error': '目录里没有找到音频文件（wav/mp3/flac/m4a/ogg…）'})
+        total = 0
+        sample = []
+        if os.path.isdir(args.input):
+            for root, dirs, names in os.walk(args.input):
+                for n in names:
+                    total += 1
+                    if len(sample) < 5:
+                        sample.append(n)
+                if total > 5000:
+                    break
+        emit({
+            'ok': False,
+            'error': '目录里没有找到可识别的音频文件（已递归查找子文件夹；支持 wav/mp3/flac/m4a/ogg/aac/wma/opus 等）。'
+                     '共看到 ' + str(total) + ' 个文件'
+                     + ('，例如：' + '、'.join(sample) if sample else '')
+                     + '。请确认选择的是存放音频的目录'
+        })
         return
+
     total_duration = 0.0
     sr_votes = {}
+    failed = []
     for f in files:
+        dur = 0.0
+        sr = 0
         try:
             info = sf.info(f)
-            total_duration += float(info.frames) / float(info.samplerate or 1)
+            dur = float(info.frames) / float(info.samplerate or 1)
             sr = int(info.samplerate or 0)
+        except Exception:
+            p2 = ff_probe(f, ffprobe, ffmpeg)
+            if p2:
+                dur, sr = p2
+        if dur > 0:
+            total_duration += dur
             if sr:
                 sr_votes[sr] = sr_votes.get(sr, 0) + 1
-        except Exception:
-            pass
+        else:
+            failed.append(f)
     if total_duration <= 0:
-        emit({'ok': False, 'error': '读不到音频时长，文件可能损坏或格式不支持'})
+        exts = {}
+        for f in files[:50]:
+            e = (os.path.splitext(f)[1] or '(无扩展名)').lower()
+            exts[e] = exts.get(e, 0) + 1
+        txt = '、'.join(k + '×' + str(v) for k, v in sorted(exts.items(), key=lambda kv: -kv[1])[:5])
+        emit({
+            'ok': False,
+            'error': '找到 ' + str(len(files)) + ' 个候选文件，但都读不到音频时长（可能不是真实音频、加密格式或缺少解码器）'
+                     + ('；类型：' + txt if txt else '')
+                     + '。示例：' + '、'.join(os.path.basename(x) for x in files[:3])
+                     + '。可先转成 mp3/wav/flac 再试' + ('' if ffmpeg else '（未找到 ffmpeg，解码兜底不可用）')
+        })
         return
     sample_rate = max(sr_votes.items(), key=lambda kv: kv[1])[0] if sr_votes else 0
 
@@ -93,22 +295,27 @@ def main():
     for f in files[:args.max_files]:
         if used >= args.max_seconds:
             break
+        dur = 0.0
         try:
-            dur = float(librosa.get_duration(path=f))
-            if dur <= 0:
-                continue
-            remain = args.max_seconds - used
-            y, _ = librosa.load(f, sr=22050, mono=True, duration=min(dur, remain + 1.0))
-            if y.size < 2000:
-                continue
-            analyzed.append(y.astype(np.float32))
-            used += min(dur, remain)
+            info = sf.info(f)
+            dur = float(info.frames) / float(info.samplerate or 1)
         except Exception:
+            p2 = ff_probe(f, ffprobe, ffmpeg)
+            if p2:
+                dur = p2[0]
+        if dur <= 0:
             continue
+        remain = args.max_seconds - used
+        y = decode_audio(f, dur, remain, ffmpeg)
+        if y is None or y.size < 2000:
+            continue
+        analyzed.append(y[: int(22050 * (remain + 1.0))])
+        used += min(dur, remain)
     if not analyzed:
-        emit({'ok': False, 'error': '音频解码失败（文件损坏或缺少解码器）'})
+        emit({'ok': False, 'error': '找到 ' + str(len(files)) + ' 个音频文件，但解码都失败了（文件损坏或缺少解码器）。示例：' + '、'.join(os.path.basename(x) for x in files[:3])})
         return
     y = np.concatenate(analyzed)
+
     sr = 22050
     if y.size < sr * 2:
         emit({'ok': False, 'error': '可分析音频太短（不足 2 秒）'})

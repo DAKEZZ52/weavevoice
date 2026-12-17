@@ -1,7 +1,23 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { cacheStamp, stampCache } from '../cacheInfo.js';
 
 const projects = ref([]);
+const favOnly = ref(false);
+const searchQ = ref('');
+const syncAt = ref('');
+const filteredProjects = computed(() => {
+  const q = String(searchQ.value || '').trim().toLowerCase();
+  return projects.value.filter((p) => {
+    if (favOnly.value && !p.favorite) return false;
+    if (!q) return true;
+    return [p.name, p.title, p.voice, p.key].some((x) => String(x || '').toLowerCase().includes(q));
+  });
+});
+function fmtStamp(iso) {
+  try { const d = new Date(iso); if (isNaN(d.getTime())) return ''; const p2 = (n) => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()); } catch (_) { return ''; }
+}
+
 const current = ref(null);
 const tasks = ref([]);
 const songs = ref([]);
@@ -32,7 +48,7 @@ function fmtSize(n) {
 async function refreshProjects() {
   try {
     const r = await window.api.projectsList();
-    if (r && r.ok) projects.value = r.projects || [];
+    if (r && r.ok) { projects.value = r.projects || []; syncAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false }); stampCache('projects'); }
   } catch (_) {}
 }
 async function refreshTasks() {
@@ -69,7 +85,8 @@ async function createFromSong() {
     const s = songs.value.find((x) => x.id === newSongId.value);
     const name = (newName.value || (s && s.name) || '').trim() || '未命名项目';
     if (!newSongId.value) { msg.value = '先在上面选一首 K 歌 缓存里的歌'; return; }
-    const r = await window.api.projectsCreate({ name, songId: newSongId.value });
+    const voice = (s && Array.isArray(s.ai) && s.ai.length && (s.ai[0].modelBase || s.ai[0].model || s.ai[0].key)) || '';
+    const r = await window.api.projectsCreate({ name, title: name, voice: String(voice), key: '原调', duration: Number(s && s.duration) || 0, songId: newSongId.value });
     if (r && r.ok) { newName.value = ''; newSongId.value = ''; await refreshProjects(); await selectProject(r.project.id); }
     else msg.value = (r && r.error) || '创建失败';
   } catch (e) { msg.value = String(e.message || e); }
@@ -126,6 +143,15 @@ async function deleteProject() {
   const r = await window.api.projectsDelete({ id: current.value.id });
   if (r && r.ok) { current.value = null; await refreshProjects(); await refreshTasks(); }
   else msg.value = (r && r.error) || '删除失败';
+}
+async function toggleFavorite(p) {
+  if (!p) return;
+  const r = await window.api.projectsFavorite({ id: p.id, favorite: !p.favorite });
+  if (r && r.ok && r.project) {
+    const idx = projects.value.findIndex((x) => x.id === p.id);
+    if (idx >= 0) projects.value.splice(idx, 1, r.project);
+    if (current.value && current.value.id === p.id) current.value = r.project;
+  }
 }
 function playAsset(type, file) {
   if (!current.value) return;
@@ -197,27 +223,43 @@ onUnmounted(() => {
         <div class="muted small" v-if="msg">{{ msg }}</div>
       </div>
       <div class="pj-sec grow">
-        <div class="pj-label">项目 <span class="muted">{{ projects.length }}</span></div>
+        <div class="pj-label">项目 <span class="muted">{{ filteredProjects.length }}/{{ projects.length }}</span></div>
+        <input class="inp" v-model="searchQ" placeholder="搜索项目 / 音色 / 调" />
+        <div class="pj-fav-tabs">
+          <button class="btn mini" :class="{ on: !favOnly }" @click="favOnly = false">全部</button>
+          <button class="btn mini" :class="{ on: favOnly }" @click="favOnly = true">已收藏</button>
+        </div>
+        <div class="muted small">离线数据{{ syncAt ? ' · 上次同步 ' + syncAt : '' }}</div>
         <div class="pj-list">
-          <button v-for="p in projects" :key="p.id" class="pj-item" :class="{ on: current && current.id === p.id }" @click="selectProject(p.id)">
-            <span class="ellipsis">{{ p.name }}</span>
-            <span class="muted small">{{ p.current || '—' }} · {{ p.versionCount }} 版</span>
+          <button v-for="p in filteredProjects" :key="p.id" class="pj-item" :class="{ on: current && current.id === p.id }" @click="selectProject(p.id)">
+            <span class="ellipsis">{{ p.favorite ? '★ ' : '' }}{{ p.name }}</span>
+            <span class="muted small">{{ p.current || '—' }} · {{ p.versionCount }} 版 · {{ p.voice || '未标音色' }}</span>
           </button>
-          <div v-if="!projects.length" class="muted small">还没有项目：用上面的按钮从歌曲或音频新建</div>
+          <div v-if="!filteredProjects.length" class="muted small">{{ projects.length ? '没有匹配的项目（换关键词或切回「全部」）' : '还没有项目：用上面的按钮从歌曲或音频新建' }}</div>
         </div>
       </div>
     </aside>
 
     <main class="pj-main">
-      <div class="pj-head">
-        <div class="pj-name-big ellipsis">{{ current ? current.name : '作品库' }}</div>
+      <div class="pj-head" v-if="current">
+        <div class="pj-cover" v-if="current.cover">
+          <img :src="'wvmedia://project/' + current.id + '/' + current.cover + '?t=' + encodeURIComponent(current.updatedAt || '')" alt="封面" />
+        </div>
+        <div class="pj-head-text">
+          <div class="pj-name-big ellipsis">{{ current.name }}</div>
+          <div class="muted small ellipsis" :title="current.name">歌名 {{ current.title || current.name }} · 音色 {{ current.voice || '—' }} · 调 {{ current.key || '—' }} · {{ Math.round(current.duration || 0) }} 秒 · 版本 {{ current.current }} · {{ fmtStamp(current.updatedAt) }}</div>
+        </div>
         <div class="pj-spacer"></div>
         <template v-if="current">
+          <button class="btn mini" @click="toggleFavorite(current)">{{ current.favorite ? '★ 已收藏' : '☆ 收藏' }}</button>
           <select class="sel" v-model="selectedVersion">
             <option v-for="v in current.versions" :key="v.id" :value="v.id">{{ v.id }} · {{ v.label }}</option>
           </select>
           <button class="btn" :disabled="!selectedVersion || selectedVersion === current.current" @click="switchVersion">切换 / 回退版本</button>
         </template>
+      </div>
+      <div class="pj-head" v-else>
+        <div class="pj-name-big ellipsis">作品库</div>
       </div>
       <div class="muted small" v-if="current">当前版本 {{ current.current }} · 共 {{ current.versionCount }} 个版本（旧版本保留可回退）</div>
 
@@ -299,6 +341,11 @@ onUnmounted(() => {
 .pj-item.on { border-color: var(--accent); background: var(--accent-soft); }
 .pj-main { display: flex; flex-direction: column; gap: 8px; padding: 2px 12px; overflow: hidden; min-width: 0; }
 .pj-head { display: flex; align-items: center; gap: 8px; }
+.pj-cover { width: 44px; height: 44px; flex: 0 0 auto; border-radius: 8px; overflow: hidden; border: 1px solid var(--line-soft); background: var(--panel-2); }
+.pj-cover img { width: 100%; height: 100%; display: block; object-fit: cover; }
+.pj-head-text { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pj-fav-tabs { display: flex; gap: 4px; }
+.btn.mini.on { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .pj-name-big { font-size: 19px; font-weight: 700; color: var(--text); min-width: 0; }
 .pj-spacer { flex: 1; }
 .panel { background: var(--panel); border: 1px solid var(--line-soft); border-radius: 8px; padding: 8px 10px; }

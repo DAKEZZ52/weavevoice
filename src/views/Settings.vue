@@ -6,6 +6,8 @@ import {
   loadAudioState, refreshAudioDevices, resetAudioSettings, probeAudioBackend,
   guessDeviceType, isBluetooth
 } from '../audio';
+import { audioStats } from '../audio/stats.js';
+import { cacheStamp, stampCache, cacheLabel } from '../cacheInfo.js';
 
 defineProps({ voicesCount: { type: Number, default: 0 } });
 
@@ -31,6 +33,47 @@ const audioErr = ref('');
 const ratingLevel = ref('standard');
 async function saveRatingLevel() {
   try { await window.api.configSet({ singDifficulty: ratingLevel.value }); } catch (_) {}
+}
+// 诊断包 / 环境检查 / 音频状态快照
+const diagBusy = ref(false);
+const diagMsg = ref('');
+async function exportDiag() {
+  if (diagBusy.value) return;
+  diagBusy.value = true;
+  diagMsg.value = '正在打包日志与设备信息…';
+  try {
+    const r = await window.api.diagExport();
+    diagMsg.value = r && r.ok ? ('已导出：' + r.path) : ((r && r.error) || '导出失败');
+  } catch (e) { diagMsg.value = String(e && e.message || e); }
+  finally { diagBusy.value = false; }
+}
+const envInfo = ref(null);
+const envBusy = ref(false);
+const envMsg = ref('');
+async function runEnvCheck() {
+  if (envBusy.value) return;
+  envBusy.value = true;
+  try {
+    const r = await window.api.envCheck();
+    if (r && r.ok) envInfo.value = r;
+  } catch (_) {}
+  finally { envBusy.value = false; }
+}
+async function fixEnv(check) {
+  if (!check) return;
+  envMsg.value = '';
+  if (check.key === 'models' && window.api.downloadModels) {
+    envMsg.value = '开始下载缺失模型…';
+    try { await window.api.downloadModels(); envMsg.value = '模型下载流程已启动'; } catch (e) { envMsg.value = String(e && e.message || e); }
+  } else if (check.key === 'rvc' && window.api.rvcInstall) {
+    envMsg.value = '开始安装带训练的 RVC…';
+    try { const r = await window.api.rvcInstall({}); envMsg.value = r && r.ok ? '安装完成' : ((r && r.error) || '安装未完成，可在训练页重试'); } catch (e) { envMsg.value = String(e && e.message || e); }
+    runEnvCheck();
+  } else if (check.key === 'python') {
+    envMsg.value = '运行环境缺少 Python 依赖包：请重新安装或修复运行环境（payload），再点「重新检查」';
+  } else {
+    envMsg.value = check.fix || '按提示处理后点「重新检查」';
+  }
 }
 const toneBusy = ref(false);
 const meterOn = ref(false);
@@ -220,6 +263,7 @@ async function refreshRvc() {
   busy.value = 'rvc';
   try {
     rvc.value = await window.api.rvcInfo();
+    stampCache('models');
   } catch (e) { error.value = String(e.message || e); }
   busy.value = '';
 }
@@ -443,9 +487,57 @@ onUnmounted(() => {
 
       <section class="card">
         <div class="head">
+          <span>音频引擎状态快照</span>
+          <div class="head-actions">
+            <span class="muted">{{ audioStats.updatedAt ? ('更新于 ' + audioStats.updatedAt) : '跟唱时自动更新' }}</span>
+          </div>
+        </div>
+        <div class="stat-grid">
+          <div class="stat-cell"><span class="muted small">采样率</span><b>{{ audioStats.sampleRate ? audioStats.sampleRate + ' Hz' : '—' }}</b></div>
+          <div class="stat-cell"><span class="muted small">估算延迟</span><b>{{ audioStats.latencyMs ? audioStats.latencyMs + ' ms' : '—' }}</b></div>
+          <div class="stat-cell"><span class="muted small">丢帧（块）</span><b>{{ audioStats.dropped }}</b></div>
+          <div class="stat-cell"><span class="muted small">收到帧数</span><b>{{ audioStats.frames }}</b></div>
+          <div class="stat-cell"><span class="muted small">输入电平</span><b>{{ audioStats.level ? (Math.round(20 * Math.log10(Math.max(1e-6, audioStats.level))) + ' dBFS') : '—' }}</b></div>
+          <div class="stat-cell"><span class="muted small">看门狗恢复</span><b>{{ audioStats.watchdog }} 次</b></div>
+        </div>
+        <div class="muted small" style="margin-top:6px">在舞台页唱一次后刷新；音频线程无响应时看门狗会自动重建。</div>
+      </section>
+
+      <section class="card">
+        <div class="head">
+          <span>环境检查（舞台 / 依赖）</span>
+          <div class="head-actions">
+            <button class="btn mini" :disabled="envBusy" @click="runEnvCheck">{{ envBusy ? '检查中…' : '重新检查' }}</button>
+          </div>
+        </div>
+        <div v-if="!envInfo" class="muted small">尚未检查：点「重新检查」查看 Python 包、模型文件、RVC 环境与音源插件状态</div>
+        <div v-else class="env-list">
+          <div v-for="c in envInfo.checks" :key="c.key" class="env-row">
+            <span class="env-dot" :class="{ ok: c.ok }">{{ c.ok ? '✓' : '!' }}</span>
+            <span class="env-title">{{ c.title }}</span>
+            <span class="muted small env-detail">{{ c.detail }}</span>
+            <button class="btn mini" v-if="!c.ok && c.key !== 'plugins'" @click="fixEnv(c)">补齐</button>
+          </div>
+        </div>
+        <div class="muted small" v-if="envMsg" style="margin-top:4px">{{ envMsg }}</div>
+      </section>
+
+      <section class="card">
+        <div class="head">
+          <span>诊断日志</span>
+          <div class="head-actions">
+            <button class="btn mini primary" :disabled="diagBusy" @click="exportDiag">{{ diagBusy ? '打包中…' : '导出诊断包' }}</button>
+          </div>
+        </div>
+        <div class="muted small">按子系统分文件记录 audio / sing / cover / models / devices，并打包日志与设备信息（不含参考文本、歌词等隐私内容）。</div>
+        <div class="muted small" v-if="diagMsg" style="margin-top:4px;word-break:break-all">{{ diagMsg }}</div>
+      </section>
+
+      <section class="card">
+        <div class="head">
           <span>RVC 模型</span>
           <div class="head-actions">
-            <span class="muted">{{ (rvc.models || []).length }} 个模型 · {{ totalModelMB.toFixed(1) }} MB</span>
+            <span class="muted" title="">{{ (rvc.models || []).length }} 个模型 · {{ totalModelMB.toFixed(1) }} MB · {{ cacheLabel('models', '本地模型') }}</span>
             <button class="btn mini" @click="importModel">导入模型…</button>
             <button class="btn mini" @click="openRvcDir">打开目录</button>
             <button class="btn mini" :disabled="busy === 'rvc'" @click="refreshRvc">刷新</button>
@@ -573,5 +665,14 @@ onUnmounted(() => {
 .route-note { padding: 8px 12px 12px; font-size: 11.5px; line-height: 1.7; color: var(--muted); border-top: 1px solid var(--line-soft, var(--line)); display: flex; flex-direction: column; gap: 4px; }
 .route-note b { color: var(--text-soft); }
 .route-note .bt { color: #d8a13a; }
+.stat-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; }
+.stat-cell { display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel-2); }
+.stat-cell b { font-size: 13px; color: var(--text); font-weight: 600; }
+.env-list { display: flex; flex-direction: column; gap: 4px; }
+.env-row { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border: 1px solid var(--line-soft); border-radius: 6px; }
+.env-dot { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 11px; border: 1px solid var(--err); color: var(--err); flex: 0 0 auto; }
+.env-dot.ok { border-color: var(--ok); color: var(--ok); }
+.env-title { font-size: 12.5px; flex: 0 0 auto; width: 120px; }
+.env-detail { flex: 1; min-width: 0; }
 #audio-card { scroll-margin-top: 8px; }
 </style>

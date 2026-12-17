@@ -29,7 +29,7 @@ async function mapLimit(items, limit, fn) {
   await Promise.all(runners);
   return out;
 }
-const { ensureModels, hasAllModels } = require('./models');
+const { ensureModels, hasAllModels, missingItems } = require('./models');
 
 let autoUpdater = null;
 try { autoUpdater = require('electron-updater').autoUpdater; } catch (_) { /* 开发环境可能没有 */ }
@@ -59,6 +59,8 @@ function initLogFile() {
   try {
     const dir = path.join(app.getPath('userData'), 'logs');
     fs.mkdirSync(dir, { recursive: true });
+    // 子系统诊断日志文件先建好，导出诊断包时五个子系统都有文件
+    try { for (const sub of ['audio', 'sing', 'cover', 'models', 'devices']) { const fp = path.join(dir, sub + '.log'); if (!fs.existsSync(fp)) fs.writeFileSync(fp, '', 'utf8'); } } catch (err) { softFail(err) }
     const d = new Date();
     const p2 = (n) => String(n).padStart(2, '0');
     logPath = path.join(dir, `app-${d.getFullYear()}${p2(d.getMonth() + 1)}${p2(d.getDate())}.log`);
@@ -89,9 +91,179 @@ function writeLine(line) {
 function logLine(line) {
   const text = String(line == null ? '' : line);
   writeLine(text);
+  routeDiag(text);
   send('log', text);
   if (process.env.GSO_DEBUG === '1') console.log('[log] ' + text);
 }
+
+// ---------- 子系统诊断日志（audio / sing / cover / models / devices） ----------
+const DIAG_SUBS = ['audio', 'sing', 'cover', 'models', 'devices'];
+function sanitizeDiag(text) {
+  let s = String(text == null ? '' : text).replace(/\r?\n/g, ' ');
+  s = s.replace(/"(text|refText|content|prompt|lyrics)"\s*:\s*"[^"]*"/g, '"$1":"[redacted]"');
+  s = s.replace(/\b(text|refText|content|prompt)=([^\s&]{8,})/g, '$1=[redacted]');
+  s = s.replace(/(参考文本|参考音频正文|文本内容)[:：].*$/g, '$1:[redacted]');
+  return s.length > 600 ? s.slice(0, 600) + '…' : s;
+}
+function diag(subsystem, message) {
+  try {
+    const sub = DIAG_SUBS.includes(subsystem) ? subsystem : 'audio';
+    const dir = path.join(app.getPath('userData'), 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    const d = new Date();
+    const p2 = (n) => String(n).padStart(2, '0');
+    const line = '[' + d.getFullYear() + '-' + p2(d.getMonth() + 1) + '-' + p2(d.getDate()) + ' ' + p2(d.getHours()) + ':' + p2(d.getMinutes()) + ':' + p2(d.getSeconds()) + '] ' + sanitizeDiag(message) + '\n';
+    fs.appendFileSync(path.join(dir, sub + '.log'), line, 'utf8');
+  } catch (_) {}
+}
+function routeDiag(line) {
+  const s = String(line || '');
+  if (/\[audio\]|ASIO|音频|麦克风|sounddevice|setSinkId/i.test(s)) diag('audio', s);
+  if (/\[跟唱\]|sing|K歌|歌词|评分|录音保存/i.test(s)) diag('sing', s);
+  if (/翻唱|cover|UVR|分离|RVC 转换/i.test(s)) diag('cover', s);
+  if (/模型|model|下载|解压|payload|SHA|校验/i.test(s)) diag('models', s);
+  if (/设备|device|热插拔|蓝牙/i.test(s)) diag('devices', s);
+}
+
+ipcMain.handle('diag:log', (_e, payload) => {
+  try { diag(String((payload && payload.subsystem) || 'audio'), String((payload && payload.message) || '')); } catch (_) {}
+  return true;
+});
+ipcMain.handle('diag:export', async () => {
+  try {
+    const os = require('os');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wv-diag-'));
+    const srcLogs = path.join(app.getPath('userData'), 'logs');
+    const dstLogs = path.join(tmp, 'logs');
+    fs.mkdirSync(dstLogs, { recursive: true });
+    let copied = 0;
+    if (fs.existsSync(srcLogs)) {
+      for (const f of fs.readdirSync(srcLogs)) {
+        if (!/\.log(\.\d+)?$/i.test(f)) continue;
+        if (!/^(app-|audio|sing|cover|models|devices)/i.test(f)) continue;
+        let txt = '';
+        try { txt = fs.readFileSync(path.join(srcLogs, f), 'utf8'); } catch (_) { continue; }
+        const lines = txt.split(/\r?\n/).slice(-4000).map((l) => sanitizeDiag(l));
+        fs.writeFileSync(path.join(dstLogs, f), lines.join('\n'), 'utf8');
+        copied += 1;
+      }
+    }
+    const safeAudio = {};
+    try {
+      const a = JSON.parse(fs.readFileSync(path.join(app.getPath('userData'), 'settings', 'audio.json'), 'utf8'));
+      for (const k of ['backend', 'sampleRate', 'bufferSize', 'inputChannels', 'outputChannels', 'latencyOffsetMs', 'noiseGateDb', 'monitor', 'asioBlockSize']) if (k in a) safeAudio[k] = a[k];
+    } catch (_) {}
+    const safeCfg = {};
+    try {
+      const c = readConfig() || {};
+      for (const k of ['singDifficulty', 'singPreset', 'singLrcProvider', 'cleanTemp', 'rvcRoot', 'patchUrl']) if (k in c) safeCfg[k] = c[k];
+    } catch (_) {}
+    let freeGB = 0, totalGB = 0;
+    try { const st = fs.statfsSync(app.getPath('userData')); freeGB = +(st.bavail * st.bsize / 1073741824).toFixed(1); totalGB = +(st.blocks * st.bsize / 1073741824).toFixed(1); } catch (_) {}
+    let missModels = [];
+    try { missModels = missingItems(payloadRoot()).map((i) => i.name); } catch (_) {}
+    let rvcDir = '';
+    try { rvcDir = rvcRoot() || ''; } catch (_) {}
+    const info = {
+      exportedAt: new Date().toISOString(),
+      appVersion: app.getVersion(),
+      electron: process.versions.electron,
+      chrome: process.versions.chrome,
+      node: process.versions.node,
+      platform: process.platform,
+      arch: process.arch,
+      osRelease: os.release(),
+      cpus: os.cpus().length,
+      cpuModel: (os.cpus()[0] && os.cpus()[0].model) || '',
+      totalMemGB: +(os.totalmem() / 1073741824).toFixed(1),
+      freeMemGB: +(os.freemem() / 1073741824).toFixed(1),
+      userDataDiskFreeGB: freeGB,
+      userDataDiskTotalGB: totalGB,
+      payloadRoot: payloadRoot(),
+      payloadReady: (() => { try { return payloadReady(); } catch (_) { return false; } })(),
+      rvcRoot: rvcDir,
+      modelsMissing: missModels,
+      audio: safeAudio,
+      config: safeCfg,
+      logFilesCopied: copied
+    };
+    fs.writeFileSync(path.join(tmp, 'deviceInfo.json'), JSON.stringify(info, null, 2), 'utf8');
+    let outDir = app.getPath('desktop');
+    try { if (!outDir || !fs.existsSync(outDir)) outDir = app.getPath('userData'); } catch (_) { outDir = app.getPath('userData'); }
+    const out = path.join(outDir, 'WeaveVoice-diag-' + stamp + '.zip');
+    const z = sevenZip();
+    const r = await new Promise((resolve) => {
+      let p;
+      try { p = spawn(z, ['a', '-tzip', out, path.join(tmp, '*')], { windowsHide: true }); } catch (e) { resolve({ code: -1, err: String(e && e.message || e) }); return; }
+      let err = '';
+      p.stdout.on('data', () => {});
+      p.stderr.on('data', (d) => { err += d; });
+      p.on('error', (e) => resolve({ code: -1, err: String(e && e.message || e) }));
+      p.on('close', (code) => resolve({ code, err }));
+    });
+    try { fs.rmSync(tmp, { recursive: true, force: true }); } catch (_) {}
+    if (r.code !== 0 || !fs.existsSync(out)) return { ok: false, error: '打包诊断包失败：' + String(r.err || '').slice(-200) };
+    try { shell.showItemInFolder(out); } catch (_) {}
+    return { ok: true, path: out, logs: copied };
+  } catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
+});
+ipcMain.handle('env:check', async () => {
+  const root = payloadRoot();
+  const checks = [];
+  let pyInfo = null;
+  let rvcDir = '';
+  try { rvcDir = rvcRoot() || ''; } catch (_) {}
+  try {
+    const rt = pythonRuntime(root);
+    const pylibs = rvcDir && fs.existsSync(path.join(rvcDir, '.pylibs')) ? path.join(rvcDir, '.pylibs') : '';
+    const env = Object.assign({}, process.env, {
+      PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1',
+      PYTHONPATH: [rt.useBase ? rt.site : '', pylibs].filter(Boolean).join(';')
+    });
+    const code = "import importlib.util as u, json; mods=['numpy','librosa','soundfile','torch','torchaudio','transformers','faiss','parselmouth']; print(json.dumps({m: bool(u.find_spec(m)) for m in mods}))";
+    pyInfo = await new Promise((resolve) => {
+      let out = '';
+      try {
+        const p = spawn(rt.exe, ['-c', code], { env, windowsHide: true });
+        p.stdout.on('data', (d) => { out += d; });
+        p.stderr.on('data', () => {});
+        p.on('error', () => resolve(null));
+        p.on('close', () => {
+          try { const line = String(out).trim().split(/\r?\n/).pop(); resolve(JSON.parse(line)); } catch (_) { resolve(null); }
+        });
+      } catch (_) { resolve(null); }
+    });
+  } catch (_) { pyInfo = null; }
+  const corePy = ['numpy', 'librosa', 'soundfile', 'torch', 'torchaudio'];
+  const missPy = pyInfo ? corePy.filter((m) => !pyInfo[m]) : corePy;
+  checks.push({
+    key: 'python', title: 'Python 依赖包',
+    ok: !!(pyInfo && missPy.length === 0),
+    detail: !pyInfo ? '无法调用 payload Python（运行环境未就绪或安装不完整）' : (missPy.length ? ('缺少：' + missPy.join('、')) : ('核心包齐全' + (pyInfo.faiss ? '，含 faiss' : '；faiss 缺失：检索索引步骤会跳过'))),
+    fix: '检查运行环境（payload）是否完整'
+  });
+  let missModels = [];
+  try { missModels = missingItems(root).map((i) => i.label || i.name); } catch (_) {}
+  checks.push({
+    key: 'models', title: '模型文件',
+    ok: missModels.length === 0,
+    detail: missModels.length ? ('缺少：' + missModels.join('、')) : '模型文件齐全',
+    fix: '设置页下载缺失模型'
+  });
+  let rvcOk = !!rvcDir;
+  let rvcDetail = '未安装 / 未找到 RVC 环境';
+  if (rvcOk) {
+    const lacks = ['train/preprocess.py'].filter((f) => !fs.existsSync(path.join(rvcDir, f)));
+    const wdir = path.join(rvcDir, 'assets', 'weights');
+    const wCount = fs.existsSync(wdir) ? fs.readdirSync(wdir).filter((f) => /\.pth$/i.test(f)).length : 0;
+    rvcDetail = lacks.length ? ('RVC 目录缺少：' + lacks.join('、')) : ('RVC 可用，已有 ' + wCount + ' 个音色模型');
+    rvcOk = lacks.length === 0;
+  }
+  checks.push({ key: 'rvc', title: 'RVC 声线环境', ok: rvcOk, detail: rvcDetail, fix: rvcOk ? '' : '安装带训练的 RVC（训练页 / 设置）并导入音色模型' });
+  checks.push({ key: 'plugins', title: '音源插件', ok: true, detail: '当前版本未启用插件系统（仅本地文件导入，不影响使用）', fix: '' });
+  return { ok: true, checks, python: pyInfo, allOk: checks.every((c) => c.ok), checkedAt: new Date().toLocaleTimeString('zh-CN', { hour12: false }) };
+});
 
 const log = logLine;
 
@@ -2167,10 +2339,24 @@ ipcMain.handle('train:list-audio', async () => {
   });
   if (r.canceled || !r.filePaths.length) return { ok: false };
   const dir = r.filePaths[0];
-  const exts = new Set(['.wav', '.mp3', '.flac', '.m4a', '.ogg']);
+  const exts = new Set(['.wav', '.mp3', '.flac', '.m4a', '.ogg', '.aac', '.opus', '.oga', '.wma', '.aif', '.aiff', '.ape', '.mka', '.mp4', '.webm', '.m4b']);
   let files = [];
   try {
-    files = fs.readdirSync(dir).filter((f) => exts.has(path.extname(f).toLowerCase()));
+    // 递归扫描（最多 5 层子目录），和体检脚本的收集范围保持一致；全民K歌等下载目录常带子文件夹
+    const walk = (d, depth) => {
+      let names = [];
+      try { names = fs.readdirSync(d, { withFileTypes: true }); } catch (_) { return; }
+      for (const ent of names) {
+        const full = path.join(d, ent.name);
+        if (ent.isDirectory()) {
+          if (depth < 5 && !ent.name.startsWith('.') && !/^\$/.test(ent.name)) walk(full, depth + 1);
+        } else if (ent.isFile() && exts.has(path.extname(ent.name).toLowerCase())) {
+          files.push(path.relative(dir, full));
+        }
+      }
+    };
+    walk(dir, 0);
+    files.sort();
   } catch (err) {
     return { ok: false, error: String(err.message || err) };
   }
@@ -2190,7 +2376,10 @@ ipcMain.handle('train:profile', async (_e, payload) => {
       PYTHONPATH: rt.useBase ? root + ';' + rt.site : root
     });
     const r = await new Promise((resolve) => {
-      const p = spawn(rt.exe, ['-u', script, '--input', dir, '--max-files', '80', '--max-seconds', '180'], { env, windowsHide: true });
+      const ff = path.join(root, 'runtime', 'ffmpeg.exe');
+      const pyArgs = ['-u', script, '--input', dir, '--max-files', '80', '--max-seconds', '180'];
+      if (fs.existsSync(ff)) pyArgs.push('--ffmpeg', ff);
+      const p = spawn(rt.exe, pyArgs, { env, windowsHide: true });
       let out = '';
       let err = '';
       p.stdout.on('data', (d) => { out += d; });
@@ -2502,20 +2691,52 @@ const RVC_BUNDLE_URL = process.env.GSO_RVC_BUNDLE || RVC_BUNDLE_MIRRORS[0];
 
 function httpsDownload(url, dest, onProgress) {
   return new Promise((resolve, reject) => {
+    const part = dest + '.part';
+    let start = 0;
+    try { if (fs.existsSync(part)) { const st = fs.statSync(part); if (st.size > 0) start = st.size; } } catch (_) {}
     const follow = (u, depth) => {
       const lib = u.startsWith('https:') ? require('https') : require('http');
-      const req = lib.get(u, { headers: { 'User-Agent': 'WeaveVoice' } }, (res) => {
+      const headers = { 'User-Agent': 'WeaveVoice' };
+      if (start > 0) headers.Range = 'bytes=' + start + '-';
+      const req = lib.get(u, { headers }, (res) => {
         if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location && depth < 6) {
           res.resume();
           return follow(new URL(res.headers.location, u).toString(), depth + 1);
         }
-        if (res.statusCode !== 200) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
-        const total = Number(res.headers['content-length'] || 0);
+        if (res.statusCode === 416) {
+          res.resume();
+          try { fs.unlinkSync(part); } catch (_) {}
+          start = 0;
+          return follow(u, depth);
+        }
+        if (res.statusCode !== 200 && res.statusCode !== 206) { res.resume(); return reject(new Error('HTTP ' + res.statusCode)); }
+        if (res.statusCode === 200) { start = 0; try { if (fs.existsSync(part)) fs.unlinkSync(part); } catch (_) {} }
+        const total = Number(res.headers['content-length'] || 0) + (res.statusCode === 206 ? start : 0);
+        // 磁盘空间预检：下载 + 解压约需 2.2 倍体积
+        try {
+          const disk = require('./models').checkDisk(path.dirname(dest), Math.round(total * 2.2));
+          if (total > 0 && !disk.ok) {
+            res.resume();
+            return reject(new Error('磁盘空间不足：需要约 ' + (disk.need / 1073741824).toFixed(1) + ' GB，可用 ' + (disk.free / 1073741824).toFixed(1) + ' GB'));
+          }
+        } catch (_) {}
         let got = 0;
-        const out = fs.createWriteStream(dest);
-        res.on('data', (d) => { got += d.length; if (onProgress) onProgress(got, total); });
+        const out = fs.createWriteStream(part, { flags: start > 0 ? 'a' : 'w' });
+        res.on('data', (d) => {
+          got += d.length;
+          if (onProgress) onProgress(start + got, total);
+        });
+        res.on('error', (e) => { try { out.end(); } catch (_) {} reject(e); });
         res.pipe(out);
-        out.on('finish', () => out.close(() => resolve(dest)));
+        out.on('finish', () => out.close(() => {
+          try {
+            const full = start + got;
+            if (res.complete === false) return reject(new Error('连接中断（保留 .part 可续传）'));
+            if (total > 0 && full !== total) return reject(new Error('下载不完整：' + full + '/' + total));
+            fs.renameSync(part, dest);
+            resolve(dest);
+          } catch (e) { reject(e); }
+        }));
         out.on('error', reject);
       });
       req.on('error', reject);
@@ -2639,12 +2860,29 @@ ipcMain.handle('rvc:install', async (_e, opts) => {
           await httpsDownload(u, zip, (got, total) => {
             if (total) say('download', { percent: Math.round((got / total) * 100), got, total });
           });
+          // 校验：opts.sha256 或同目录 SHA256SUMS；都不存在时下载函数已核对文件大小
+          let expect = String((opts && opts.sha256) || '').toLowerCase();
+          if (!expect) {
+            try {
+              const mdl = require('./models');
+              let dirU = '';
+              try { dirU = new URL(u).toString().replace(/[^/]+$/, ''); } catch (_) { dirU = u.replace(/[^/]+$/, ''); }
+              const rS = await mdl.fetchText(dirU + 'SHA256SUMS', 5000);
+              if (rS.ok) {
+                const map = mdl.parseSums(rS.text);
+                const base = path.basename((() => { try { return new URL(u).pathname; } catch (_) { return u; } })());
+                if (map[base]) expect = map[base];
+              }
+            } catch (_) {}
+          }
+          if (expect) {
+            const gotHash = await require('./models').sha256File(zip);
+            if (gotHash !== expect) { try { fs.unlinkSync(zip); } catch (_) {} throw new Error('SHA256 校验失败'); }
+            log('RVC 包 SHA256 校验通过');
+          }
           lastErr = null;
           break;
-        } catch (e) {
-          lastErr = e;
-          log('RVC 包下载失败，切换备用源：' + u);
-        }
+        } catch (e) { lastErr = e; log('RVC 包下载失败，切换备用源：' + u); }
       }
       if (lastErr) throw lastErr;
     }
@@ -2658,6 +2896,9 @@ ipcMain.handle('rvc:install', async (_e, opts) => {
       pr.on('close', (code) => resolve({ code, out }));
     });
     if (rx.code !== 0) throw new Error('解压失败：' + rx.out.slice(-200));
+    if (!fs.existsSync(path.join(target, 'train', 'preprocess.py')) || !fs.existsSync(path.join(target, 'assets'))) {
+      throw new Error('解压校验失败：RVC 包缺少 train/preprocess.py 或 assets 目录（压缩包可能损坏，请重试或换源）');
+    }
 
     say('deps');
     const py = pythonRuntime(payload);

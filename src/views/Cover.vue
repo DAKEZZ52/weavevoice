@@ -2,6 +2,7 @@
 import Slider from '../components/Slider.vue';
 import { uiState } from '../store';
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { stampCache, cacheLabel } from '../cacheInfo.js';
 
 const props = defineProps({
   ready: { type: Boolean, default: false },
@@ -205,6 +206,7 @@ onMounted(async () => {
   }
   try { const cfg0 = await window.api.configGet(); if (cfg0 && typeof cfg0.cleanTemp !== 'undefined') cleanTemp.value = !!cfg0.cleanTemp; } catch (_) {}
   info.value = await window.api.rvcInfo();
+  stampCache('models');
   if (info.value.models && info.value.models.length) model.value = info.value.models[0].path;
   if (info.value.indices && info.value.indices.length) index.value = info.value.indices[0].path;
   // 恢复上次的转换记录与参数（软件重启后不丢）
@@ -250,6 +252,7 @@ async function refresh() {
   const r = await window.api.rvcInfo();
   if (r.ok) {
     info.value = r;
+    stampCache('models');
     if (!model.value && r.models.length) model.value = r.models[0].path;
   } else {
     info.value = r;
@@ -769,6 +772,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
             <option v-for="m in historyModels" :key="m.path" :value="m.path">{{ m.name }} · {{ m.sizeMB }}MB</option>
           </optgroup>
         </select>
+        <div class="muted small" style="margin-top:2px">{{ cacheLabel('models', '本地模型列表') }}</div>
         <label class="insp-label" style="margin-top: 8px">检索索引</label>
         <select v-model="index" class="sel">
           <option value="">不使用索引（更快，但没那么像）</option>
