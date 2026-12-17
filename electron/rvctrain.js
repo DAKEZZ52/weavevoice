@@ -1,4 +1,4 @@
-// RVC 训练流水线：切分 → 特征 → 训练 → 索引
+﻿// RVC 训练流水线：切分 → 特征 → 训练 → 索引
 // 由 main.js 调用：require('./rvctrain')({...})
 const { spawn } = require('child_process');
 
@@ -20,9 +20,24 @@ module.exports = function setupRvcTrain(ctx) {
     if (local) {
       const pr = payloadRoot();
       const rt = ctx.pythonRuntime(pr);
-      return { exe: rt.exe, site: rt.useBase ? rt.site : '' };
+      // 程序自装 RVC 把训练依赖（parselmouth / faiss 等 wheels）装到了 <rvc>\.pylibs；
+      // 之前训练流程漏加这个目录 → 报 No module named 'parselmouth'（推理流程 main.js/sing.js 已加）
+      const libs = path.join(root, '.pylibs');
+      const parts = [];
+      if (rt.useBase && rt.site) parts.push(rt.site);
+      if (fs.existsSync(libs)) parts.push(libs);
+      return { exe: rt.exe, site: parts.join(';') };
     }
     return { exe: venv, site: '' };
+  }
+
+  // 组装训练用 PYTHONPATH：RVC 根 + 解释器 site-packages/.pylibs + 兜底占位模块目录
+  function pyPath(root, site) {
+    const parts = [root];
+    if (site) parts.push(site);
+    const stubDir = path.join(__dirname, 'py', 'stubs');
+    try { if (fs.existsSync(stubDir)) parts.push(stubDir); } catch (_) {}
+    return parts.join(';');
   }
 
   function run(exe, args, root, site, onLine) {
@@ -33,7 +48,7 @@ module.exports = function setupRvcTrain(ctx) {
         PYTHONUNBUFFERED: '1',
         RVC_CUDA_GRAPH: '0',
         PATH: path.join(payloadRoot(), 'runtime') + ';' + process.env.PATH,
-        PYTHONPATH: site ? root + ';' + site : root
+        PYTHONPATH: pyPath(root, site)
       });
       const p = spawn(exe, args, { cwd: root, env, windowsHide: true });
       proc = p;
@@ -190,7 +205,7 @@ module.exports = function setupRvcTrain(ctx) {
       const env = Object.assign({}, process.env, {
         PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
         PATH: path.join(payloadRoot(), 'runtime') + ';' + process.env.PATH,
-        PYTHONPATH: site ? root + ';' + site : root
+        PYTHONPATH: pyPath(root, site)
       });
       const code = "import torch,sys;c=torch.load(sys.argv[1],map_location='cpu',weights_only=False);print('ITER='+str(c.get('iteration') or 0))";
       let out = '';
@@ -211,7 +226,7 @@ module.exports = function setupRvcTrain(ctx) {
       const env = Object.assign({}, process.env, {
         PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
         PATH: path.join(payloadRoot(), 'runtime') + ';' + process.env.PATH,
-        PYTHONPATH: site ? root + ';' + site : root
+        PYTHONPATH: pyPath(root, site)
       });
       const script = path.join(__dirname, 'py', 'rvc_from_weight.py');
       const preDir = path.join(root, 'assets', 'pretrained_v2');
@@ -395,17 +410,39 @@ module.exports = function setupRvcTrain(ctx) {
         '-pg', pgArg,
         '-pd', pdArg,
         '-l', '1', '-c', '0', '-sw', resume ? '0' : '1', '-v', 'v2'];
+      let usedBatch = batch;
       r = await run(exe, trainArgs(batch), root, site,
         (l) => { if (/轮次|loss|保存|完成|失败/.test(l)) line(l); });
       // 显存不足：自动降一档重试一次
       if (r.code !== 0 && /out of memory|CUDA error|OutOfMemory/i.test(r.out) && batch > 1) {
         const smaller = Math.max(1, batch - 1);
+        usedBatch = smaller;
         line('显存不足，自动降到 batch ' + smaller + ' 重试…');
         r = await run(exe, trainArgs(smaller), root, site,
           (l) => { if (/轮次|loss|保存|完成|失败/.test(l)) line(l); });
       }
       if (canceled) return { ok: false, error: '已取消' };
       if (r.code !== 0) return { ok: false, error: '训练失败：' + r.out.slice(-400) };
+
+      // 训练指标：从 train.train 输出里解析最低 loss_gen / loss_disc 及对应轮次
+      let bestGen = null;
+      let bestDisc = null;
+      let bestEpoch = 0;
+      {
+        let curEpoch = baseEpoch;
+        for (const ln of String(r.out || '').split(/\r?\n/)) {
+          const em = /轮次：\s*(\d+)/.exec(ln);
+          if (em) curEpoch = Number(em[1]);
+          const lm = /loss_disc=([\d.]+),\s*loss_gen=([\d.]+)/.exec(ln);
+          if (lm) {
+            const d = Number(lm[1]);
+            const g = Number(lm[2]);
+            if (Number.isFinite(g) && (bestGen === null || g < bestGen)) {
+              bestGen = g; bestDisc = Number.isFinite(d) ? d : null; bestEpoch = curEpoch;
+            }
+          }
+        }
+      }
 
       // 5) 索引（按全部切片重建）
       say('index', { percent: 92 });
@@ -419,8 +456,9 @@ module.exports = function setupRvcTrain(ctx) {
       const idx = fs.existsSync(idxDir) ? fs.readdirSync(idxDir).filter((f) => f.startsWith(name) && f.endsWith('.index')).sort().pop() : '';
       say('done', { percent: 100 });
       line((fromWeight ? '权重加训完成：' : (resume ? '加训完成：' : '训练完成：')) + (fs.existsSync(pth) ? pth : '(未找到 .pth)') + (idx ? (' ｜ 索引 ' + idx) : ''));
+      if (bestGen !== null) line('训练指标：最低 loss_gen ' + bestGen.toFixed(3) + (bestDisc !== null ? (' / loss_disc ' + bestDisc.toFixed(3)) : '') + '（第 ' + bestEpoch + ' 轮）');
       try { ctx.notifyDone && ctx.notifyDone(resume ? '加训完成' : '训练完成', name + (resume ? ' 加训结束' : ' 训练结束') + '，可以去翻唱页试听'); } catch (_) {}
-      return { ok: true, model: pth, index: idx ? path.join(idxDir, idx) : '', exp: name, resume, fromWeight, baseEpoch, totalEpochs, addedEpochs: addEpochs, addedDir: inputDir || '', backup: backupWeight };
+      return { ok: true, model: pth, index: idx ? path.join(idxDir, idx) : '', exp: name, resume, fromWeight, baseEpoch, totalEpochs, addedEpochs: addEpochs, addedDir: inputDir || '', backup: backupWeight, epochs: totalEpochs, addedEpochsDone: addEpochs, batchSize: usedBatch, bestLoss: bestGen === null ? null : { gen: +bestGen.toFixed(3), disc: bestDisc === null ? null : +bestDisc.toFixed(3), epoch: bestEpoch } };
     } catch (err) {
       line('异常：' + String(err.message || err));
       return { ok: false, error: String(err.message || err) };

@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const channels = ['phase', 'log', 'download-progress', 'install-progress', 'batch:item', 'batch:done',
-  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log', 'sing:progress', 'audio:asio-event', 'float:state', 'float:status'];
+  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log', 'sing:progress', 'audio:asio-event', 'float:state', 'float:status', 'projects:task', 'projects:task-update', 'projects:updated'];
 
 contextBridge.exposeInMainWorld('api', {
   state: () => ipcRenderer.invoke('state'),
@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('api', {
   readAudio: (payload) => ipcRenderer.invoke('read-audio', payload),
   trimRef: (payload) => ipcRenderer.invoke('trim-ref', payload),
   pickTrainDir: () => ipcRenderer.invoke('train:list-audio'),
+  trainProfile: (payload) => ipcRenderer.invoke('train:profile', payload),
   pickAudio: () => ipcRenderer.invoke('pick-audio'),
   rvcInfo: () => ipcRenderer.invoke('rvc:info'),
   pitchHint: (payload) => ipcRenderer.invoke('pitch-hint', payload),
@@ -69,6 +70,7 @@ contextBridge.exposeInMainWorld('api', {
   singFetchLrc: (payload) => ipcRenderer.invoke('sing:fetchLrc', payload),
   // 舞台跟唱（阶段 2）
   singTargetF0: (payload) => ipcRenderer.invoke('sing:targetF0', payload),
+  singPitchAdvice: (payload) => ipcRenderer.invoke('sing:pitchAdvice', payload),
   singRecStart: (payload) => ipcRenderer.invoke('sing:recStart', payload),
   singRecChunk: (payload) => ipcRenderer.invoke('sing:recChunk', payload),
   singRecFinish: (payload) => ipcRenderer.invoke('sing:recFinish', payload),
@@ -93,6 +95,18 @@ contextBridge.exposeInMainWorld('api', {
   floatState: () => ipcRenderer.invoke('float:state'),
   floatSetLock: (locked) => ipcRenderer.invoke('float:setLock', { locked: !!locked }),
   floatUpdate: (payload) => ipcRenderer.invoke('float:update', payload),
+  // 作品库：项目资产 / 版本 / 任务队列
+  projectsList: () => ipcRenderer.invoke('projects:list'),
+  projectsCreate: (payload) => ipcRenderer.invoke('projects:create', payload),
+  projectsGet: (payload) => ipcRenderer.invoke('projects:get', payload),
+  projectsNewVersion: (payload) => ipcRenderer.invoke('projects:newVersion', payload),
+  projectsSwitchVersion: (payload) => ipcRenderer.invoke('projects:switchVersion', payload),
+  projectsDelete: (payload) => ipcRenderer.invoke('projects:delete', payload),
+  projectsEnqueue: (payload) => ipcRenderer.invoke('projects:enqueue', payload),
+  projectsTasks: (payload) => ipcRenderer.invoke('projects:tasks', payload),
+  projectsRetry: (payload) => ipcRenderer.invoke('projects:retry', payload),
+  projectsExportAsset: (payload) => ipcRenderer.invoke('projects:exportAsset', payload),
+  projectsOpenDir: (payload) => ipcRenderer.invoke('projects:openDir', payload),
   rvcTrainStart: (opts) => ipcRenderer.invoke('rvctrain:start', opts),
   rvcTrainCancel: () => ipcRenderer.invoke('rvctrain:cancel'),
   rvcTrainList: () => ipcRenderer.invoke('rvctrain:list'),

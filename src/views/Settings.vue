@@ -27,6 +27,11 @@ const audio = audioState.settings;
 const audioCard = ref(null);
 const audioMsg = ref('');
 const audioErr = ref('');
+// 跟唱评分档位（配置 config.json 的 singDifficulty，与舞台页同一个字段）
+const ratingLevel = ref('standard');
+async function saveRatingLevel() {
+  try { await window.api.configSet({ singDifficulty: ratingLevel.value }); } catch (_) {}
+}
 const toneBusy = ref(false);
 const meterOn = ref(false);
 const meterLevel = ref(0);
@@ -307,6 +312,7 @@ onMounted(async () => {
   try {
     const cfg = await window.api.configGet();
     if (cfg && cfg.patchUrl) patchUrl.value = cfg.patchUrl;
+    if (cfg && ['loose', 'standard', 'strict'].includes(cfg.singDifficulty)) ratingLevel.value = cfg.singDifficulty;
   } catch (_) {}
   await refresh();
   // 音频设置
@@ -399,6 +405,23 @@ onUnmounted(() => {
             </div>
             <div class="muted small">麦克风延迟补偿：-200 ~ +200 ms</div>
           </div>
+
+          <label class="al">噪声阈值</label>
+          <div class="av">
+            <div class="offset-row">
+              <Slider v-model="audio.noiseGateDb" :min="-70" :max="-20" :step="1" />
+              <input class="num" type="number" min="-70" max="-20" step="1" v-model.number="audio.noiseGateDb" />
+              <span class="muted small">dBFS</span>
+            </div>
+            <div class="muted small">输入电平低于这个值的帧当作静音（实时音高条显示“没唱”），默认 -45 dBFS</div>
+          </div>
+
+          <label class="al">跟唱评分</label>
+          <select class="sel" v-model="ratingLevel" @change="saveRatingLevel">
+            <option value="loose">宽松</option>
+            <option value="standard">标准</option>
+            <option value="strict">严格</option>
+          </select>
         </div>
 
         <div class="audio-actions">

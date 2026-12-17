@@ -14,6 +14,7 @@ module.exports = function setupAudio(ctx) {
     inputChannels: 1,           // 1 | 2
     outputChannels: 2,          // 1 | 2
     latencyOffsetMs: 0,         // 麦克风延迟校准，-200..200
+    noiseGateDb: -45,           // 噪声阈值（dBFS）：低于它的输入当静音（实时音高门限）
     monitor: false,             // 输入监听开关（舞台页使用）
     asioHostApi: '',            // ASIO hostapi 索引（字符串）
     asioInputDevice: '',
@@ -39,6 +40,7 @@ module.exports = function setupAudio(ctx) {
     out.inputChannels = Number(out.inputChannels) === 2 ? 2 : 1;
     out.outputChannels = Number(out.outputChannels) === 1 ? 1 : 2;
     out.latencyOffsetMs = clampNum(out.latencyOffsetMs, -200, 200, 0);
+    out.noiseGateDb = clampNum(out.noiseGateDb, -70, -20, -45);
     out.monitor = !!out.monitor;
     out.asioBlockSize = clampNum(out.asioBlockSize, 32, 2048, 256);
     out.inputId = String(out.inputId || '');

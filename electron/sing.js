@@ -548,34 +548,39 @@ module.exports = function setupSing(ctx) {
   ipcMain.handle('sing:searchLrc', async (_e, payload) => {
     const kw = String((payload && payload.keyword) || '').trim();
     if (!kw) return { ok: false, error: '请输入歌名' };
+    const want = ['auto', 'netease', 'kugou'].includes(payload && payload.provider) ? payload.provider : 'auto';
     // 网易云音乐（公开搜索接口）
-    try {
-      const r = await httpGetText('https://music.163.com/api/search/get/web?s=' + encodeURIComponent(kw) + '&type=1&limit=8', { Referer: 'https://music.163.com/' });
-      if (r.ok) {
-        const j = JSON.parse(r.data);
-        const list = (j.result && j.result.songs) || [];
-        if (list.length) {
-          return {
-            ok: true, provider: 'netease',
-            items: list.map((s) => ({ id: String(s.id), title: s.name, artist: (s.artists || []).map((a) => a.name).join(' / ') }))
-          };
+    if (want === 'auto' || want === 'netease') {
+      try {
+        const r = await httpGetText('https://music.163.com/api/search/get/web?s=' + encodeURIComponent(kw) + '&type=1&limit=8', { Referer: 'https://music.163.com/' });
+        if (r.ok) {
+          const j = JSON.parse(r.data);
+          const list = (j.result && j.result.songs) || [];
+          if (list.length) {
+            return {
+              ok: true, provider: 'netease',
+              items: list.map((s) => ({ id: String(s.id), title: s.name, artist: (s.artists || []).map((a) => a.name).join(' / ') }))
+            };
+          }
         }
-      }
-    } catch (err) { /* 继续尝试下一个源 */ }
+      } catch (err) { /* 继续尝试下一个源 */ }
+    }
     // 酷狗（公开搜索接口，作为兜底）
-    try {
-      const r2 = await httpGetText('https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(kw) + '&page=1&pagesize=8&showtype=1', {});
-      if (r2.ok) {
-        const j2 = JSON.parse(r2.data);
-        const list2 = (j2.data && j2.data.info) || [];
-        if (list2.length) {
-          return {
-            ok: true, provider: 'kugou',
-            items: list2.map((s) => ({ id: s.hash, title: s.songname, artist: s.singername, keyword: kw }))
-          };
+    if (want === 'auto' || want === 'kugou') {
+      try {
+        const r2 = await httpGetText('https://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=' + encodeURIComponent(kw) + '&page=1&pagesize=8&showtype=1', {});
+        if (r2.ok) {
+          const j2 = JSON.parse(r2.data);
+          const list2 = (j2.data && j2.data.info) || [];
+          if (list2.length) {
+            return {
+              ok: true, provider: 'kugou',
+              items: list2.map((s) => ({ id: s.hash, title: s.songname, artist: s.singername, keyword: kw }))
+            };
+          }
         }
-      }
-    } catch (err) { /* ignore */ }
+      } catch (err) { /* ignore */ }
+    }
     return { ok: false, error: '联网搜词失败（网络不通或接口变了），可以手动粘贴 LRC 歌词' };
   });
 
@@ -656,6 +661,7 @@ module.exports = function setupSing(ctx) {
       let base;
       if (host === 'sing') base = path.resolve(singRoot());
       else if (host === 'out') base = path.resolve(coverOutputDir());
+      else if (host === 'project') base = path.resolve(path.join(app.getPath('userData'), 'projects'));
       else return new Response('not found', { status: 404 });
       const abs = path.resolve(base, segs.join('/'));
       if (abs !== base && !abs.startsWith(base + path.sep)) return new Response('forbidden', { status: 403 });

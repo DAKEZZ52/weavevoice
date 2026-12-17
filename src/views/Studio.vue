@@ -9,6 +9,7 @@ import GuideOverlay from '../components/GuideOverlay.vue';
 import Cover from './Cover.vue';
 import Sing from './Sing.vue';
 import Stage from './Stage.vue';
+import Projects from './Projects.vue';
 
 
 const props = defineProps({ phase: { type: String, default: 'starting' } });
@@ -103,6 +104,7 @@ const ICON = {
   sing: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M6.2 12.2V4.4l6-1.2v7.6" stroke-linejoin="round"/><circle cx="4.6" cy="12.4" r="1.6"/><circle cx="10.6" cy="10.8" r="1.6"/></svg>',
   stage: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 12l-3.8 2 .7-4.3-3.1-3 4.3-.6z" stroke-linejoin="round"/></svg>',
   train: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.4l1.6 3.4 3.6.5-2.6 2.6.6 3.7L8 10.9l-3.2 1.7.6-3.7L2.8 6.3l3.6-.5z" stroke-linejoin="round"/></svg>',
+  projects: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2.2 4.2h4l1.3 1.6h6.3v6.8H2.2z" stroke-linejoin="round"/><path d="M2.2 4.2v-1h3.4l1 1.4" stroke-linejoin="round"/></svg>',
   settings: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" stroke-linecap="round"/></svg>'
 };
 
@@ -112,6 +114,7 @@ const MODES = [
   { id: 'cover', label: '翻唱', icon: ICON.cover, needsRvc: true },
   { id: 'sing', label: 'K歌', icon: ICON.sing, needsRvc: true },
   { id: 'stage', label: '舞台', icon: ICON.stage, needsRvc: true },
+  { id: 'projects', label: '作品库', icon: ICON.projects },
   { id: 'train', label: '训练', icon: ICON.train },
   { id: 'settings', label: '设置', icon: ICON.settings }
 ];
@@ -128,6 +131,7 @@ const PAGE = {
   cover: ['翻唱', '把人声换成你的音色，再和伴奏合起来'],
   sing: ['K歌', '选一首歌，看歌词跟着听，切换原唱 / 伴奏 / AI 人声，导出混音'],
   stage: ['舞台', '自己唱 / AI 演唱 / AI 跟唱，歌词高亮、循环与慢速'],
+  projects: ['作品库', '项目资产、版本回退与任务队列（失败原因可重试）'],
   train: ['训练', '用你的录音训练一个新音色'],
   settings: ['设置', '音色、权重、主题与使用指南']
 };
@@ -146,7 +150,7 @@ async function openOutput() {
   if (r && r.ok === false) error.value = '打开输出目录失败：' + (r.error || '未知错误');
 }
 
-const mode = ref(['cover', 'sing', 'stage', 'train', 'settings'].includes(hashMode) ? hashMode : 'cover');
+const mode = ref(['cover', 'sing', 'stage', 'projects', 'train', 'settings'].includes(hashMode) ? hashMode : 'cover');
 const queue = ref([]);
 const batchRunning = ref(false);
 const batchDir = ref('');
@@ -731,6 +735,7 @@ function replay(item) {
         <Cover v-else-if="mode === 'cover'" :ready="ready" :pitch-hint="coverPitch" />
         <Sing v-else-if="mode === 'sing'" :ready="ready" />
         <Stage v-else-if="mode === 'stage'" :ready="ready" />
+        <Projects v-else-if="mode === 'projects'" />
         <Settings v-else-if="mode === 'settings'" :voices-count="voices.length" @guide="showGuide = true" />
 
       </div>

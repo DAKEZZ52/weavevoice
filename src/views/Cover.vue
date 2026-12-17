@@ -36,7 +36,7 @@ async function saveCleanTemp() { try { await window.api.configSet({ cleanTemp: !
 const pitch = ref(0);
 const hintText = ref('');
 
-watch(model, (v) => syncIndex(v));
+watch(model, (v) => { syncIndex(v); if (inputFile.value) probePitch(inputFile.value); });
 
 watch(() => props.pitchHint, (v) => {
   if (v === null || v === undefined) return;
@@ -379,7 +379,8 @@ async function probePitch(path) {
   pitchAdvice.value = null;
   if (!path) return;
   try {
-    const r = await window.api.pitchHint({ path });
+    const mb = baseName(String(model.value || '').split(/[\\/]/).pop() || '');
+    const r = await window.api.pitchHint({ path, model: mb });
     if (r && r.ok) pitchAdvice.value = r;
   } catch (_) {}
 }
@@ -791,9 +792,10 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
         <div class="row"><span>变调（半音）</span><input class="num" type="number" step="1" min="-12" max="12" v-model.number="pitch" /></div>
         <Slider v-model="pitch" :min="-12" :max="12" :step="1" />
         <div class="advice" v-if="pitchAdvice && pitchAdvice.ok && pitchAdvice.shift !== pitch">
-          <span>这首歌中位音高 {{ pitchAdvice.median }} Hz，建议变调 {{ pitchAdvice.shift > 0 ? '+' + pitchAdvice.shift : pitchAdvice.shift }}</span>
-          <button class="preset" style="flex:0 0 auto" @click="applyPitchAdvice">采纳</button>
+          <span>智能推荐 {{ pitchAdvice.shift > 0 ? '+' + pitchAdvice.shift : pitchAdvice.shift }} 半音（歌曲中位 {{ pitchAdvice.median }} Hz<span v-if="pitchAdvice.ref_median"> · 音色中位 {{ pitchAdvice.ref_median }} Hz</span>）</span>
+          <button class="preset" style="flex:0 0 auto" @click="applyPitchAdvice">一键应用</button>
         </div>
+        <div class="muted small" v-else-if="pitchAdvice && pitchAdvice.ok && pitchAdvice.ref_median">智能推荐 {{ pitchAdvice.shift > 0 ? '+' + pitchAdvice.shift : (pitchAdvice.shift === 0 ? '0' : pitchAdvice.shift) }} 半音（已应用）</div>
       </div>
 
       <div class="insp-sec">

@@ -20,6 +20,10 @@ const tab = ref('lyrics'); // lyrics | disc
 const mode = ref('self'); // self | ai | duet
 const guideVol = ref(60);
 const aiAsOriginal = ref(false);
+// 混音总线：伴奏 / AI人声 / 自己（监听）/ 混响 各自音量
+const mixBus = ref({ inst: 1, ai: 1, self: 1, reverb: 0.15 });
+const mixOpen = ref(false);
+const exportPreset = ref('off');
 const speed = ref(1);
 const lrcOffset = ref(0); // ms，正数 = 歌词整体往后推
 
@@ -38,7 +42,38 @@ const searchItems = ref([]);
 const searchBusy = ref(false);
 const searchMsg = ref('');
 const searchProvider = ref('');
+// 搜词源（可配置，存 config.json 的 singLrcProvider）：auto / netease / kugou
+const lrcProvider = ref('auto');
+watch(lrcProvider, (v) => { try { window.api.configSet({ singLrcProvider: v }); } catch (_) {} });
 const audioNote = ref('');
+// 智能变调推荐（歌曲人声 vs 音色声域）
+const pitchAdvice = ref(null);
+const pitchShift = ref(0);
+async function loadPitchAdvice() {
+  if (!song.value) return;
+  try {
+    const info2 = await window.api.rvcInfo();
+    if (info2 && info2.ok) info.value = info2;
+    let model = '';
+    const models = (info.value.models || []);
+    if (models.length) {
+      try {
+        const h = await window.api.coverHistory();
+        const last = h && h.last && h.last.model;
+        if (last && models.some((m) => m.path === last)) model = last;
+      } catch (_) {}
+      if (!model) model = models[0].path;
+    }
+    const base = String(model).replace(/^.*[\\/]/, '').replace(/\.pth$/i, '').toLowerCase();
+    const r = await window.api.singPitchAdvice({ id: song.value.id, model: base });
+    pitchAdvice.value = (r && r.ok) ? r : null;
+  } catch (_) { pitchAdvice.value = null; }
+}
+function applyPitchAdvice() {
+  if (pitchAdvice.value && pitchAdvice.value.ok) {
+    pitchShift.value = Number(pitchAdvice.value.shift) || 0;
+  }
+}
 // 悬浮歌词窗口状态
 const floatOpen = ref(false);
 const floatLocked = ref(false);
@@ -154,18 +189,20 @@ function targetHzAt(songT) {
 }
 const targetHzNow = computed(() => targetHzAt(curTime.value - (Number(audioState.settings.latencyOffsetMs) || 0) / 1000));
 const liveHz = computed(() => liveF0.value || 0);
-const pitchCents = computed(() => (targetHzNow.value > 0 && liveHz.value > 0) ? 1200 * Math.log2(liveHz.value / targetHzNow.value) : null);
+const noiseGateLin = computed(() => Math.pow(10, (Number(audioState.settings.noiseGateDb != null ? audioState.settings.noiseGateDb : -45)) / 20));
+const liveVoiced = computed(() => liveHz.value > 0 && liveConf.value >= 0.35 && liveRms.value >= noiseGateLin.value);
+const pitchCents = computed(() => (targetHzNow.value > 0 && liveVoiced.value) ? 1200 * Math.log2(liveHz.value / targetHzNow.value) : null);
 const pitchState = computed(() => {
   const c = pitchCents.value;
-  if (c == null || liveConf.value < 0.35) return '';
+  if (c == null || !liveVoiced.value) return '';
   if (Math.abs(c) <= 50) return 'ok';
   return c > 0 ? 'high' : 'low';
 });
 const pitchText = computed(() => {
   const tz = targetHzNow.value;
-  if (!tz && liveHz.value <= 0) return '';
-  if (!tz) return liveHz.value > 0 ? '多唱' : '';
-  if (liveHz.value <= 0 || liveConf.value < 0.35) return '没唱';
+  if (!tz && !liveVoiced.value) return '';
+  if (!tz) return liveVoiced.value ? '多唱' : '';
+  if (!liveVoiced.value) return '没唱';
   const c = pitchCents.value;
   if (c == null) return '';
   if (Math.abs(c) <= 50) return '准';
@@ -203,6 +240,7 @@ async function clearHistory() {
 async function saveDifficulty() {
   try { await window.api.configSet({ singDifficulty: difficulty.value }); } catch (_) {}
 }
+watch(exportPreset, (v) => { try { window.api.configSet({ singPreset: v }); } catch (_) {} });
 
 async function ensureTarget() {
   if (targetF0.value || targetBusy.value || !song.value) return;
@@ -332,6 +370,7 @@ async function ensureMic() {
       onPcm: (samples) => { if (recId) window.api.singRecChunk({ recId, samples }); }
     });
     micOn.value = true;
+    applyMix(); // 建立麦克风监听总线：按当前模式权重/自己/混响平滑设置
     const track = mic.stream.getAudioTracks()[0];
     if (track) track.addEventListener('ended', () => { micErr.value = '麦克风已断开'; stopMic(); finishRec(); });
     return true;
@@ -411,10 +450,11 @@ async function runScore(path) {
 
 async function exportRec(kind, format, playIt) {
   if (!recPath.value || !song.value) return;
-  const key = recPath.value + '|' + kind + '|' + format;
+  const preset = exportPreset.value || 'off';
+  const key = recPath.value + '|' + kind + '|' + format + '|' + preset;
   let r = (playIt && expCache.has(key)) ? expCache.get(key) : null;
   if (!r) {
-    try { r = await window.api.singExportRec({ songId: song.value.id, recPath: recPath.value, kind, format }); }
+    try { r = await window.api.singExportRec({ songId: song.value.id, recPath: recPath.value, kind, format, preset }); }
     catch (e) { r = { ok: false, error: String(e.message || e) }; }
     if (!r || !r.ok) { exportMsg.value = (r && r.error) || '导出失败'; return; }
     if (playIt) expCache.set(key, r);
@@ -567,7 +607,7 @@ watch([origUrl, instUrl, aiUrl], () => {
   applyRate();
 });
 
-watch([mode, guideVol, aiAsOriginal], () => { applyMix(); });
+watch([mode, guideVol, aiAsOriginal, mixBus], () => { applyMix(); }, { deep: true });
 watch(speed, async (sp) => {
   if (!song.value) return;
   if (Number(sp) === 1) { slowFiles.value = null; speedMsg.value = ''; return; }
@@ -601,31 +641,56 @@ function setElSrc(el, url) {
   }
 }
 
+const mixRamps = new WeakMap();
+function rampVolume(el, target, ms = 200) {
+  if (!el) return;
+  const t = Math.max(0, Math.min(1, Number(target) || 0));
+  const cur = (typeof el.volume === 'number' && Number.isFinite(el.volume)) ? el.volume : 0;
+  if (Math.abs(cur - t) < 0.002) { try { el.volume = t; } catch (_) {} return; }
+  const prev = mixRamps.get(el);
+  if (prev && prev.raf) cancelAnimationFrame(prev.raf);
+  const t0 = performance.now();
+  const from = cur;
+  const st = { raf: 0 };
+  const step = (now) => {
+    const k = Math.min(1, (now - t0) / ms);
+    try { el.volume = from + (t - from) * k; } catch (_) {}
+    if (k < 1) st.raf = requestAnimationFrame(step);
+    else { st.raf = 0; try { el.volume = t; } catch (_) {} }
+  };
+  st.raf = requestAnimationFrame(step);
+  mixRamps.set(el, st);
+}
 function applyMix() {
+  // 模式权重（规格）：自己唱 伴奏 1.0；AI演唱 伴奏 0.8 + AI人声 1.0；AI跟唱 伴奏 0.7 + 导唱(默认 60%) + 自己 1.0
+  // 再乘以混音总线各分轨音量；切换用约 200ms 的 rAF 渐变防咔哒
   const m = mode.value;
   const inst = hasInst.value;
+  const bus = mixBus.value;
+  let wOrig = 0;
+  let wInst = 0;
+  let wAi = 0;
   if (m === 'self') {
-    // 伴奏为主；没有伴奏就放原唱
-    origEl.volume = inst ? 0 : 1;
-    instEl.volume = inst ? 1 : 0;
-    aiEl.volume = 0;
+    if (inst) wInst = 1.0; else wOrig = 1.0;
   } else if (m === 'ai') {
-    if (aiAsOriginal.value || !hasAi.value) {
-      origEl.volume = 1; instEl.volume = 0; aiEl.volume = 0;
-    } else {
-      origEl.volume = 0;
-      instEl.volume = inst ? 0.9 : 0;
-      aiEl.volume = 1;
-    }
+    if (aiAsOriginal.value || !hasAi.value) wOrig = 1.0;
+    else { wInst = inst ? 0.8 : 0; wAi = 1.0; }
   } else {
-    // duet：伴奏 + AI 导唱（可调音量）
-    if (!hasAi.value) {
-      origEl.volume = 1; instEl.volume = 0; aiEl.volume = 0;
-    } else {
-      origEl.volume = 0;
-      instEl.volume = inst ? 0.9 : 0;
-      aiEl.volume = Math.max(0, Math.min(1, (Number(guideVol.value) || 0) / 100));
-    }
+    if (!hasAi.value) wOrig = 1.0;
+    else { wInst = inst ? 0.7 : 0; wAi = (Number(guideVol.value) || 0) / 100; }
+  }
+  rampVolume(origEl, wOrig);
+  rampVolume(instEl, wInst * (Number(bus.inst) || 0));
+  rampVolume(aiEl, wAi * (Number(bus.ai) || 0));
+  // 「自己」与「混响」总线：走输入监听（设置 → 音频 → 输入监听 打开时生效）
+  if (mic && typeof mic.setMonitorLevels === 'function') {
+    const monitorOn = !!audioState.settings.monitor;
+    const selfW = (m === 'self' || m === 'duet') ? 1.0 : 0;
+    const selfVol = Math.max(0, Math.min(1, Number(bus.self) || 0));
+    const rev = Math.max(0, Math.min(1, Number(bus.reverb) || 0));
+    const dry = monitorOn ? Math.min(1, 0.6 * selfW * selfVol) : 0;
+    const wet = monitorOn ? Math.min(1, 0.7 * selfW * selfVol * rev) : 0;
+    mic.setMonitorLevels(dry, wet);
   }
 }
 
@@ -778,7 +843,7 @@ async function doSearch() {
   searchBusy.value = true;
   searchMsg.value = '搜索中…';
   try {
-    const r = await window.api.singSearchLrc({ keyword: searchKeyword.value.trim() });
+    const r = await window.api.singSearchLrc({ keyword: searchKeyword.value.trim(), provider: lrcProvider.value });
     if (!r || !r.ok) { searchItems.value = []; searchMsg.value = (r && r.error) || '搜索失败'; }
     else { searchItems.value = r.items || []; searchProvider.value = r.provider || ''; searchMsg.value = r.items && r.items.length ? '' : '没搜到，换个关键词试试'; }
   } catch (e) { searchMsg.value = String(e.message || e); }
@@ -837,6 +902,7 @@ async function loadSong(id) {
   clearLoop();
   error.value = '';
   if (micMode.value) ensureTarget();
+  loadPitchAdvice();
 }
 
 function stopAudio() {
@@ -872,12 +938,13 @@ async function prepareSong() {
   prepStage.value = 'separating';
   prepMsg.value = '';
   try {
-    const r = await window.api.singPrepare({ id: song.value.id, model, index: idx ? idx.path : '', indexRate: 0.75, protect: 0.4, pitch: 0 });
+    const r = await window.api.singPrepare({ id: song.value.id, model, index: idx ? idx.path : '', indexRate: 0.75, protect: 0.4, pitch: Number(pitchShift.value) || 0 });
     if (!r || !r.ok) { error.value = (r && r.error) || '准备失败'; return; }
     targetF0.value = null;
     await reloadSong();
     await refreshSongs();
     if (micMode.value) ensureTarget();
+    loadPitchAdvice();
   } catch (e) { error.value = String(e.message || e); }
   finally { preparing.value = false; prepStage.value = ''; prepMsg.value = ''; }
 }
@@ -973,6 +1040,8 @@ onMounted(async () => {
     const cfg = await window.api.configGet();
     if (cfg && cfg.singLast) id = cfg.singLast;
     if (cfg && ['loose', 'standard', 'strict'].includes(cfg.singDifficulty)) difficulty.value = cfg.singDifficulty;
+    if (cfg && ['off', 'clean', 'pop', 'studio'].includes(cfg.singPreset)) exportPreset.value = cfg.singPreset;
+    if (cfg && ['auto', 'netease', 'kugou'].includes(cfg.singLrcProvider)) lrcProvider.value = cfg.singLrcProvider;
   } catch (_) {}
   await loadHistory();
   pitchLoop();
@@ -1067,6 +1136,14 @@ onUnmounted(() => {
       </div>
     </section>
 
+    <div class="pitch-advice" v-if="pitchAdvice && pitchAdvice.ok && (pitchAdvice.mode === 'voice' || pitchAdvice.shift !== 0 || pitchShift !== 0)">
+      <span class="muted small">智能推荐</span>
+      <b class="mono">{{ pitchAdvice.shift > 0 ? '+' : '' }}{{ pitchAdvice.shift }} 半音</b>
+      <span class="muted small">歌曲中位 {{ pitchAdvice.median }} Hz<template v-if="pitchAdvice.ref_median"> · 音色中位 {{ pitchAdvice.ref_median }} Hz</template></span>
+      <span class="muted small" v-if="pitchShift === pitchAdvice.shift">已应用（重新准备 AI 人声后生效）</span>
+      <button class="btn mini" v-else :disabled="preparing" @click="applyPitchAdvice">一键应用</button>
+    </div>
+
     <main class="stage-mid" v-if="tab === 'lyrics'">
       <div class="stage-lyrics" v-if="lrc.length">
         <button v-for="(l, i) in lrc" :key="i" class="lyr" :class="{ active: i === activeLine, passed: i < activeLine, weak: weakLines.has(i) }" @click="jumpLine(l)">
@@ -1109,6 +1186,12 @@ onUnmounted(() => {
         <span class="sc-grade" :class="'g-' + score.grade">{{ score.grade }}</span>
         <span class="sc-sub muted small">音准 {{ score.pitch }} · 节奏 {{ score.rhythm }} · 完整度 {{ score.completeness }} · 稳定度 {{ score.stability }}</span>
         <span class="tabs-gap"></span>
+        <select class="sel mini-sel" v-model="exportPreset" title="人声预设（导出 / 试听时应用）">
+          <option value="off">原声（关闭预设）</option>
+          <option value="clean">清唱（压缩/限幅）</option>
+          <option value="pop">流行（EQ/轻混响）</option>
+          <option value="studio">录音棚（EQ/混响/压缩）</option>
+        </select>
         <button class="btn mini" @click="exportRec('vocal', 'wav', true)">试听清唱</button>
         <button class="btn mini" @click="exportRec('mix', 'wav', true)">试听混音</button>
         <button class="btn mini" @click="exportRec('vocal', 'm4a', false)">清唱 m4a</button>
@@ -1165,6 +1248,7 @@ onUnmounted(() => {
           <Slider v-model="guideVol" :min="0" :max="100" :step="5" />
         </div>
         <button class="btn mini" v-if="mode === 'ai' && hasAi" :disabled="!song" @click="exportAiSing">导出 AI 演唱</button>
+        <button class="btn mini" :class="{ on: mixOpen }" @click="mixOpen = !mixOpen">混音</button>
         <label class="diff-box">
           <span class="muted small">评分</span>
           <select class="sel mini-sel" v-model="difficulty" @change="saveDifficulty">
@@ -1176,6 +1260,14 @@ onUnmounted(() => {
       </div>
 
       <div class="hint-row muted small">{{ modeHint }}</div>
+
+      <div class="mix-panel" v-if="mixOpen">
+        <label class="mix-item"><span>伴奏</span><Slider v-model="mixBus.inst" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.inst * 100) }}%</b></label>
+        <label class="mix-item"><span>AI 人声</span><Slider v-model="mixBus.ai" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.ai * 100) }}%</b></label>
+        <label class="mix-item"><span>自己</span><Slider v-model="mixBus.self" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.self * 100) }}%</b></label>
+        <label class="mix-item"><span>混响</span><Slider v-model="mixBus.reverb" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.reverb * 100) }}%</b></label>
+        <span class="muted small">模式切换自动配比（自己唱 伴奏 1.0；AI 演唱 伴奏 0.8 + AI 1.0；AI 跟唱 伴奏 0.7 + 导唱 + 自己 1.0），约 200ms 平滑过渡；「自己 / 混响」经输入监听总线（设置 → 音频 → 输入监听 开）</span>
+      </div>
 
       <div class="audio-line">
         <span class="muted small">输出：{{ outLabel }} · {{ audioSummary }}</span>
@@ -1223,6 +1315,11 @@ onUnmounted(() => {
         <div class="dlg-title">联网搜词</div>
         <div class="search-row">
           <input class="inp" v-model="searchKeyword" placeholder="歌名 歌手" @keyup.enter="doSearch" />
+          <select class="sel" v-model="lrcProvider" title="搜词源" style="width:auto">
+            <option value="auto">自动（网易云→酷狗）</option>
+            <option value="netease">网易云音乐</option>
+            <option value="kugou">酷狗</option>
+          </select>
           <button class="btn primary" :disabled="searchBusy" @click="doSearch">{{ searchBusy ? '搜索中…' : '搜索' }}</button>
         </div>
         <div class="muted small" v-if="searchMsg">{{ searchMsg }}</div>
@@ -1279,6 +1376,9 @@ onUnmounted(() => {
 .pitch-tag.ps-low { border-color: var(--warn); }
 .beat-tag { color: var(--accent); border-color: var(--accent); }
 .rec-tag { color: var(--err); border-color: var(--err); }
+.pitch-advice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 0 0 6px; }
+.pitch-advice b { color: var(--accent); font-size: 12.5px; }
+.pitch-advice b.applied { color: var(--ok); }
 
 /* 歌词 / 唱片 */
 .stage-mid { flex: 1 1 auto; min-height: 96px; display: flex; align-items: center; justify-content: center; padding: 2px 0 8px; overflow: hidden; }
@@ -1359,6 +1459,10 @@ onUnmounted(() => {
 .hint-row { color: var(--muted); font-size: 11.5px; }
 .audio-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 3px 8px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel-2); font-size: 11.5px; }
 .audio-line .warn { color: var(--warn); }
+.mix-panel { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 2px 12px; padding: 5px 8px; border: 1px solid var(--line-soft); border-radius: 6px; background: var(--panel-2); }
+.mix-item { display: grid; grid-template-columns: 44px minmax(0, 1fr) 36px; align-items: center; gap: 6px; font-size: 11.5px; color: var(--text-2); }
+.mix-item b { text-align: right; font-weight: 600; color: var(--text); }
+.mix-panel > .muted { grid-column: 1 / -1; line-height: 1.5; }
 .ctrl-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ctrl-sep { width: 1px; height: 18px; background: var(--line); }
 .ctrl-label { margin-right: 2px; }

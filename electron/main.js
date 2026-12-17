@@ -2177,6 +2177,35 @@ ipcMain.handle('train:list-audio', async () => {
   return { ok: true, dir, count: files.length, files: files.slice(0, 50) };
 });
 
+// 训练素材体检：librosa 分析时长 / 有声占比 / 噪声 / 音量 / 音域 / 稳定度 / 总分
+ipcMain.handle('train:profile', async (_e, payload) => {
+  try {
+    const dir = String((payload && payload.dir) || '');
+    if (!dir || !fs.existsSync(dir)) return { ok: false, error: '素材目录不存在' };
+    const root = payloadRoot();
+    const rt = pythonRuntime(root);
+    const script = pyScript('dataset_profile.py');
+    const env = Object.assign({}, process.env, {
+      PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+      PYTHONPATH: rt.useBase ? root + ';' + rt.site : root
+    });
+    const r = await new Promise((resolve) => {
+      const p = spawn(rt.exe, ['-u', script, '--input', dir, '--max-files', '80', '--max-seconds', '180'], { env, windowsHide: true });
+      let out = '';
+      let err = '';
+      p.stdout.on('data', (d) => { out += d; });
+      p.stderr.on('data', (d) => { err += d; });
+      p.on('error', (e) => resolve({ code: -1, out, err: err + String((e && e.message) || e) }));
+      p.on('close', (code) => resolve({ code, out, err }));
+    });
+    const lines = String(r.out || '').split(/\r?\n/).map((s) => s.trim()).filter((s) => s.startsWith('{'));
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      try { return JSON.parse(lines[i]); } catch (_) {}
+    }
+    return { ok: false, error: String(r.err || '体检失败').slice(-200) || '体检失败' };
+  } catch (err) { return { ok: false, error: String(err.message || err) }; }
+});
+
 
 
 
@@ -2526,7 +2555,12 @@ try {
 
 // ---------- 舞台跟唱：目标 F0 / 录音 / 评分 / 历史 / 导出 ----------
 try {
-  require('./singmic')({ ipcMain, app, fs, path, spawn, payloadRoot, pythonRuntime, pyScript, coverOutputDir, log, sing: singMod });
+  require('./singmic')({ ipcMain, app, fs, path, spawn, payloadRoot, pythonRuntime, pyScript, coverOutputDir, log, rvcRoot, sing: singMod });
+} catch (err) { softFail(err); }
+
+// ---------- 项目资产 / 版本 / 任务队列 ----------
+try {
+  require('./projects')({ ipcMain, app, fs, path, spawn, send, log, coverOutputDir, payloadRoot, pythonRuntime, pyScript, sing: singMod });
 } catch (err) { softFail(err); }
 
 // ---------- 音频输入输出设置（音频后端/设备/ASIO 探测） ----------
@@ -2738,8 +2772,20 @@ ipcMain.handle('pitch-hint', async (_e, payload) => {
       PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1',
       PYTHONPATH: rt.useBase ? payload2 + ';' + rt.site : payload2
     });
+    // 可选：目标音色参考音频（payload.ref 文件/目录），或按模型名从训练目录 logs/<音色>/0_gt_wavs 取参考样本
+    const args = ['-u', script, '--input', file];
+    let ref = String((payload && payload.ref) || '');
+    if (!ref && payload && payload.model) {
+      const root = rvcRoot();
+      const base = String(payload.model).replace(/_e\d+_s\d+\.pth$/i, '').replace(/\.pth$/i, '');
+      if (root && base) {
+        const cand = path.join(root, 'logs', base, '0_gt_wavs');
+        if (fs.existsSync(cand)) ref = cand;
+      }
+    }
+    if (ref) args.push('--ref', ref);
     const r = await new Promise((resolve) => {
-      const p = spawn(rt.exe, ['-u', script, '--input', file], { env, windowsHide: true });
+      const p = spawn(rt.exe, args, { env, windowsHide: true });
       let out = '';
       let err = '';
       p.stdout.on('data', (d) => { out += d; });

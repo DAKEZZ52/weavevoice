@@ -50,8 +50,30 @@ const elapsedText = () => {
 
 async function pickDir() {
   const r = await window.api.pickTrainDir();
-  if (r && r.dir) inputDir.value = r.dir;
+  if (r && r.dir) { inputDir.value = r.dir; analyzeDir(); }
 }
+
+// 素材体检（train:profile）
+const profile = ref(null);
+const profileBusy = ref(false);
+const profileErr = ref('');
+async function analyzeDir() {
+  profile.value = null;
+  profileErr.value = '';
+  if (!inputDir.value) return;
+  profileBusy.value = true;
+  try {
+    const r = await window.api.trainProfile({ dir: inputDir.value });
+    if (r && r.ok) profile.value = r;
+    else profileErr.value = (r && r.error) || '素材体检失败';
+  } catch (e) { profileErr.value = String(e.message || e); }
+  finally { profileBusy.value = false; }
+}
+const profileWeak = computed(() => {
+  const p = profile.value;
+  if (!p) return false;
+  return p.dataset_quality_score < 0.5 || (p.issues || []).some((i) => /时长不足|噪声偏高|音量太低|几乎没有/.test(i));
+});
 
 const isResume = computed(() => !!resumeExp.value);
 const selExp = computed(() => exps.value.find((x) => x.name === resumeExp.value) || null);
@@ -63,7 +85,7 @@ function selectExp(x) {
   if (resumeExp.value === x.name) resumeExp.value = '';
   else { resumeExp.value = x.name; name.value = x.name; }
 }
-function clearNewDir() { inputDir.value = ''; }
+function clearNewDir() { inputDir.value = ''; profile.value = null; profileErr.value = ''; }
 
 async function start() {
   if (running.value) return;
@@ -125,6 +147,16 @@ onMounted(async () => {
     if (p.stage) stage.value = p.stage;
     if (typeof p.percent === 'number') percent.value = p.percent;
   }));
+  // 调试/自动化：hash 里带 dir=<编码后的目录> 时直接载入素材并体检
+  try {
+    const m = /(?:^|[#&?])dir=([^&]+)/.exec(String(location.hash || ''));
+    if (m) {
+      const d = decodeURIComponent(m[1]);
+      if (d) { inputDir.value = d; analyzeDir(); }
+    }
+    const mn = /(?:^|[#&?])name=([^&]+)/.exec(String(location.hash || ''));
+    if (mn) { const nm = decodeURIComponent(mn[1]).toLowerCase().replace(/[^a-z0-9_\-]/g, ''); if (nm) name.value = nm; }
+  } catch (_) {}
 });
 
 onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (timerId) clearInterval(timerId); });
@@ -193,6 +225,42 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
         <div class="mono small muted ellipsis" :title="previewPath">{{ previewPath }}</div>
       </div>
 
+      <section class="card profile-card" v-if="profileBusy || profile || profileErr">
+        <div class="pf-head">
+          <span class="pf-title">素材体检</span>
+          <template v-if="profile">
+            <span class="pf-score" :class="{ weak: profile.dataset_quality_score < 0.55 }">{{ Math.round(profile.dataset_quality_score * 100) }}<em>/100</em></span>
+            <span class="muted small">{{ profile.files }} 个文件 · {{ (profile.duration >= 60 ? (Math.round(profile.duration / 6) / 10) + ' 分钟' : Math.round(profile.duration) + ' 秒') }} · {{ profile.sample_rate }} Hz</span>
+          </template>
+          <span class="pf-spacer"></span>
+          <button class="btn mini" :disabled="profileBusy || !inputDir" @click="analyzeDir">{{ profileBusy ? '分析中…' : '重新体检' }}</button>
+        </div>
+        <div class="muted small" v-if="profileBusy">正在分析素材（pyin 音高 + 谱平坦度 + 音量）…</div>
+        <div class="pf-err small" v-if="profileErr">{{ profileErr }}</div>
+        <template v-if="profile">
+          <div class="pf-items">
+            <div class="pf-item" v-for="it in profile.items" :key="it.key" :title="it.comment">
+              <span class="pf-label">{{ it.label }}</span>
+              <span class="pf-bar"><i :class="{ bad: !it.ok }" :style="{ width: Math.round((it.score || 0) * 100) + '%' }"></i></span>
+              <span class="pf-val mono">{{ it.value }}</span>
+            </div>
+          </div>
+          <div class="pf-note muted small" v-if="profile.issues && profile.issues.length">问题：{{ profile.issues.join('；') }}</div>
+          <div class="pf-note small" v-if="profile.suggestions && profile.suggestions.length">建议：{{ profile.suggestions.join('；') }}</div>
+          <div class="pf-warn small" v-if="profileWeak">素材有明显问题，建议先按上面建议处理；仍可点「{{ isResume ? '开始加训' : '开始训练' }}」强制继续。</div>
+        </template>
+      </section>
+
+      <section class="card metrics-card" v-if="result && result.ok">
+        <div class="pf-head"><span class="pf-title">训练结果</span><span class="pf-spacer"></span><span class="muted small">{{ result.exp }}</span></div>
+        <div class="metrics-row">
+          <span>轮数 <b class="mono">{{ result.epochs != null ? result.epochs : '—' }}</b></span>
+          <span>batch <b class="mono">{{ result.batchSize != null ? result.batchSize : '—' }}</b></span>
+          <span>最佳 loss_gen <b class="mono">{{ result.bestLoss && result.bestLoss.gen != null ? result.bestLoss.gen : '—' }}</b><em v-if="result.bestLoss && result.bestLoss.epoch"> @ 第 {{ result.bestLoss.epoch }} 轮</em></span>
+          <span v-if="result.bestLoss && result.bestLoss.disc != null">loss_disc <b class="mono">{{ result.bestLoss.disc }}</b></span>
+        </div>
+      </section>
+
       <div class="progress" v-if="running">
         <div class="bar"><i class="active"></i></div>
         <div class="progress-meta">
@@ -241,7 +309,7 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
 
       <div class="insp-sec">
         <div class="row"><span>{{ isResume ? '本次追加轮数' : '训练轮数' }}</span><b class="mono">{{ epochs }}</b></div>
-        <Slider v-model="epochs" :min="20" :max="300" :step="10" />
+        <Slider v-model="epochs" :min="10" :max="300" :step="10" />
         <div class="muted small" v-if="isResume">在最新检查点的进度上继续跑这么多轮，不是总轮数</div>
 
         <div class="row"><span>批大小（显存）</span><b class="mono">{{ batch }}</b></div>
@@ -317,4 +385,27 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
 .exp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .exp-tag { flex: 0 0 auto; font-size: 10.5px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
 .exp-tag.on { border-color: var(--accent); color: var(--accent); background: var(--card); font-weight: 600; }
+
+/* 素材体检 / 训练指标 */
+.profile-card, .metrics-card { display: flex; flex-direction: column; gap: 6px; }
+.pf-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.pf-title { font-size: 12.5px; font-weight: 600; color: var(--text); }
+.pf-spacer { flex: 1; }
+.pf-score { font-size: 20px; font-weight: 700; color: var(--ok); line-height: 1; }
+.pf-score.weak { color: var(--err); }
+.pf-score em { font-style: normal; font-size: 11px; font-weight: 400; color: var(--muted); margin-left: 1px; }
+.pf-err { color: var(--err); }
+.pf-items { display: grid; grid-template-columns: 1fr 1fr; gap: 3px 14px; }
+.pf-item { display: grid; grid-template-columns: 56px minmax(0,1fr) 78px; align-items: center; gap: 6px; font-size: 11.5px; }
+.pf-label { color: var(--muted); }
+.pf-bar { height: 5px; border-radius: 3px; background: var(--panel-3); overflow: hidden; }
+.pf-bar i { display: block; height: 100%; background: var(--ok); border-radius: 3px; }
+.pf-bar i.bad { background: var(--err); }
+.pf-val { text-align: right; color: var(--text-2); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pf-note { color: var(--text-2); line-height: 1.5; }
+.pf-note.muted { color: var(--muted); }
+.pf-warn { color: var(--warn); }
+.metrics-row { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+.metrics-row b { color: var(--text); font-weight: 600; }
+.metrics-row em { font-style: normal; color: var(--muted); font-size: 11px; }
 </style>

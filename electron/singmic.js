@@ -88,6 +88,37 @@ module.exports = function setupSingMic(ctx) {
     catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   });
 
+  // 智能变调推荐：歌曲原唱人声 vs 目标音色声域（音色训练目录的切片，找不到用歌曲已有的 AI 人声当代理）
+  ipcMain.handle('sing:pitchAdvice', async (_e, payload) => {
+    try {
+      const id = String((payload && payload.id) || '');
+      const dir = sing.dirOf(id);
+      if (!dir) return { ok: false, error: '没有找到歌曲缓存' };
+      const vocals = path.join(dir, 'vocals.wav');
+      const src = fs.existsSync(vocals) ? vocals : path.join(dir, 'song.wav');
+      if (!fs.existsSync(src)) return { ok: false, error: '找不到歌曲人声' };
+      const args = ['--input', src];
+      let ref = '';
+      const mb = String((payload && payload.model) || '').replace(/_e\d+_s\d+\.pth$/i, '').replace(/\.pth$/i, '');
+      try {
+        const root = ctx.rvcRoot ? ctx.rvcRoot() : '';
+        if (root && mb) {
+          const cand = path.join(root, 'logs', mb, '0_gt_wavs');
+          if (fs.existsSync(cand)) ref = cand;
+        }
+      } catch (_) {}
+      if (!ref) {
+        const ai = (fs.existsSync(dir) ? fs.readdirSync(dir) : []).filter((f) => /^ai_vocal_.*\.wav$/i.test(f)).sort();
+        if (ai.length) ref = path.join(dir, ai[ai.length - 1]);
+      }
+      if (ref) args.push('--ref', ref);
+      const r = await runPy('pitch_hint.py', args, 120000);
+      const j = lastJson(r.out);
+      if (!j || !j.ok) return { ok: false, error: (j && j.error) || String(r.err || '').slice(-200) || '分析失败' };
+      return j;
+    } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
+  });
+
   // ---------- 录音：AudioWorklet PCM 分块 → wav ----------
   const recs = new Map();
   let recSeq = 0;
@@ -303,15 +334,23 @@ module.exports = function setupSingMic(ctx) {
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
       const inst = dir ? path.join(dir, 'inst.wav') : '';
       const hasInst = kind === 'mix' && inst && fs.existsSync(inst);
-      const base = '跟唱_' + safeName(meta.name || id || 'song') + '_' + stamp + (kind === 'mix' ? '_混音' : '_清唱');
+      const preset = ['off', 'clean', 'pop', 'studio'].includes(payload && payload.preset) ? payload.preset : 'off';
+      const chains = {
+        off: 'aresample=48000',
+        clean: 'aresample=48000,highpass=f=80,acompressor=threshold=-18dB:ratio=3:attack=10:release=150:makeup=2,alimiter=limit=0.97',
+        pop: 'aresample=48000,highpass=f=80,equalizer=f=250:t=q:w=1.0:g=1.5,equalizer=f=3000:t=q:w=1.2:g=2,acompressor=threshold=-18dB:ratio=3:attack=8:release=140:makeup=2,aecho=0.8:0.75:45|70:0.25|0.18,alimiter=limit=0.97',
+        studio: 'aresample=48000,highpass=f=70,equalizer=f=200:t=q:w=1.0:g=1,equalizer=f=2500:t=q:w=1.2:g=1.5,acompressor=threshold=-20dB:ratio=4:attack=6:release=120:makeup=3,aecho=0.8:0.8:55|85:0.32|0.24,alimiter=limit=0.97'
+      };
+      const vChain = chains[preset] || chains.off;
+      const base = '跟唱_' + safeName(meta.name || id || 'song') + '_' + stamp + (kind === 'mix' ? '_混音' : '_清唱') + (preset !== 'off' ? '_' + preset : '');
       const out = path.join(outDir, base + '.' + format);
       const codec = format === 'm4a' ? ['-c:a', 'aac', '-b:a', '192k'] : [];
       let args;
       if (hasInst) {
-        const filt = '[0:a]aresample=48000,volume=1.0[v];[1:a]aresample=48000,volume=0.75[i];[v][i]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97[out]';
+        const filt = '[0:a]' + vChain + '[v];[1:a]aresample=48000,volume=0.75[i];[v][i]amix=inputs=2:normalize=0:duration=longest,alimiter=limit=0.97[out]';
         args = ['-y', '-v', 'error', '-i', recPath, '-i', inst, '-filter_complex', filt, '-map', '[out]', '-ar', '44100', '-ac', '2'].concat(codec, [out]);
       } else {
-        args = ['-y', '-v', 'error', '-i', recPath, '-ar', '44100', '-ac', '2'].concat(codec, [out]);
+        args = ['-y', '-v', 'error', '-i', recPath, '-filter:a', vChain, '-ar', '44100', '-ac', '2'].concat(codec, [out]);
       }
       const r = await new Promise((resolve) => {
         const p = spawn(ff, args, { windowsHide: true });
