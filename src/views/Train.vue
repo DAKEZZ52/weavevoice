@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
 import Slider from '../components/Slider.vue';
 
 const support = ref({ ok: false, hasTrain: false, error: '' });
@@ -53,6 +53,18 @@ async function pickDir() {
   if (r && r.dir) inputDir.value = r.dir;
 }
 
+const isResume = computed(() => !!resumeExp.value);
+const selExp = computed(() => exps.value.find((x) => x.name === resumeExp.value) || null);
+const fromWeightOnly = computed(() => !!(selExp.value && !selExp.value.canResume && selExp.value.hasFinal));
+
+function selectExp(x) {
+  if (!x.canResume && !x.hasFinal) { error.value = '「' + x.name + '」既没有检查点也没有权重，不能加训'; return; }
+  error.value = '';
+  if (resumeExp.value === x.name) resumeExp.value = '';
+  else { resumeExp.value = x.name; name.value = x.name; }
+}
+function clearNewDir() { inputDir.value = ''; }
+
 async function start() {
   if (running.value) return;
   error.value = '';
@@ -64,14 +76,15 @@ async function start() {
   elapsed.value = 0;
   timerId = setInterval(() => { elapsed.value += 1; }, 1000);
   try {
+    const useResume = !!resumeExp.value;
     const r = await window.api.rvcTrainStart({
       inputDir: inputDir.value,
-      name: name.value,
+      name: useResume ? resumeExp.value : name.value,
       sr: sr.value,
       epochs: Number(epochs.value),
       batch: Number(batch.value),
       threads: Number(threads.value),
-      resume: !!resumeExp.value
+      resume: useResume
     });
     if (!r.ok) { error.value = r.error || '训练失败'; }
     else { result.value = r; stage.value = 'done'; percent.value = 100; }
@@ -123,9 +136,12 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
     <aside class="lib">
       <div class="lib-title">训练素材</div>
       <div class="lib-sec">
-        <button class="btn primary wide" @click="pickDir">选择素材文件夹</button>
-        <div class="lib-file mono" :title="inputDir">{{ inputDir || '未选择' }}</div>
-        <div class="muted small">建议 10~40 分钟干净人声（分离过伴奏的 wav）</div>
+        <button class="btn primary wide" @click="pickDir">{{ isResume ? (inputDir ? '更换新增素材文件夹' : (fromWeightOnly ? '选择新素材文件夹（必选）' : '选择新增素材（可选）')) : '选择素材文件夹' }}</button>
+        <div class="lib-file mono" :title="inputDir">{{ inputDir || (isResume ? (fromWeightOnly ? '需要选择新素材' : '不新增素材（仅续训）') : '未选择') }}</div>
+        <div class="muted small" v-if="!isResume">建议 10~40 分钟干净人声（分离过伴奏的 wav）</div>
+        <div class="muted small" v-else-if="fromWeightOnly && !inputDir">这个音色只有最终权重（没有训练检查点）：加训需要选新素材，会从该权重起步训练并覆盖更新同名模型（原权重自动备份）</div>
+        <div class="muted small" v-else-if="inputDir">这些新素材会切分后并入「{{ resumeExp }}」，{{ fromWeightOnly ? '并从最终权重起步训练' : '旧素材保留' }}。<button class="btn mini" style="margin-left: 6px" @click="clearNewDir">不加新素材</button></div>
+        <div class="muted small" v-else>不选也可以：直接从「{{ resumeExp }}」最新检查点继续训练原素材</div>
       </div>
 
       <div class="lib-sec">
@@ -134,18 +150,19 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
       </div>
 
       <div class="lib-sec grow">
-        <div class="lib-label">最近训练 <span class="muted">{{ exps.length }}</span></div>
+        <div class="lib-label">已有音色（点选即可加训） <span class="muted">{{ exps.length }}</span></div>
         <div class="lib-list">
-          <button v-for="x in exps" :key="x.name" class="exp-item" :class="{ on: resumeExp === x.name }"
-            :title="'点击选择「' + x.name + '」续训'"
-            @click="resumeExp = (resumeExp === x.name ? '' : x.name); name = x.name">
+          <button v-for="x in exps" :key="x.name" class="exp-item" :class="{ on: resumeExp === x.name, disabled: !x.canResume && !x.hasFinal }"
+            :title="x.canResume ? ('点击选择「' + x.name + '」加训 / 续训') : (x.hasFinal ? ('「' + x.name + '」只有最终权重：选择它并新选素材即可加训') : '这个音色没有检查点也没有权重')"
+            @click="selectExp(x)">
             <span class="exp-radio" :class="{ on: resumeExp === x.name }"></span>
             <span class="exp-name ellipsis">{{ x.name }}</span>
-            <span class="exp-tag" :class="{ on: resumeExp === x.name }">{{ resumeExp === x.name ? '续训' : (x.ckptCount + ' 档') }}</span>
+            <span class="exp-tag" :class="{ on: resumeExp === x.name }">{{ resumeExp === x.name ? '加训中' : (x.canResume ? (x.ckptCount + ' 档') : (x.hasFinal ? '仅权重' : '无检查点')) }}</span>
           </button>
-          <div v-if="!exps.length" class="muted small">还没有训练记录</div>
+          <div v-if="!exps.length" class="muted small">还没有音色（训练或导入 RVC 模型后会出现在这里）</div>
         </div>
-        <div class="muted small" v-if="resumeExp">已选「{{ resumeExp }}」→ 将从它的最新检查点续训（跳过切分与特征）</div>
+        <div class="muted small" v-if="resumeExp && fromWeightOnly">已选「{{ resumeExp }}」：只有最终权重，加训需要选新素材（从权重起步）</div>
+        <div class="muted small" v-else-if="resumeExp">已选「{{ resumeExp }}」：将从最新检查点继续；选新素材就是加训，不选就是原素材续训</div>
       </div>
 
       <div class="lib-sec" v-if="result">
@@ -159,10 +176,10 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
     <main class="stage">
       <div class="stage-head">
         <div class="stage-title">训练</div>
-        <div class="stage-sub mono ellipsis">{{ name || '未命名音色' }} · {{ sr === 48000 ? '48k' : '40k' }} · {{ epochs }} 轮</div>
+        <div class="stage-sub mono ellipsis">{{ (isResume ? resumeExp : name) || '未命名音色' }} · {{ sr === 48000 ? '48k' : '40k' }} · {{ isResume ? '追加 ' + epochs + ' 轮' : epochs + ' 轮' }}{{ isResume ? (fromWeightOnly ? (inputDir ? ' · 仅权重起步' : ' · 缺新素材') : (inputDir ? ' · 含新素材' : ' · 仅原素材')) : '' }}</div>
         <div class="stage-actions">
-          <button class="btn primary" :disabled="running || !inputDir || !name" @click="start">
-            {{ running ? (stageLabel[stage] || '训练中…') : '开始训练' }}
+          <button class="btn primary" :disabled="running || !(isResume ? (fromWeightOnly ? (resumeExp && inputDir) : resumeExp) : (inputDir && name))" @click="start">
+            {{ running ? (stageLabel[stage] || '训练中…') : (isResume ? (fromWeightOnly ? '用权重加训' : (inputDir ? '开始加训' : '继续训练')) : '开始训练') }}
           </button>
           <button class="btn mini" :disabled="!running" @click="cancel">停止</button>
           <button class="btn mini" :disabled="running || previewing" @click="previewSong">
@@ -207,21 +224,25 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
 
       <div class="insp-sec">
         <label class="insp-label">音色名（英文/数字）</label>
-        <input v-model="name" class="sel mono" placeholder="qingge" />
+        <input v-model="name" class="sel mono" placeholder="qingge" :disabled="isResume" />
+        <div class="muted small" v-if="isResume">加训沿用已选音色名「{{ resumeExp }}」</div>
+        <div class="muted small" v-else>想给同一个音色加数据？先点左边「已有音色」再选新素材。</div>
       </div>
 
       <div class="insp-sec">
         <label class="insp-label">采样率</label>
-        <select v-model.number="sr" class="sel">
+        <select v-model.number="sr" class="sel" :disabled="isResume">
           <option :value="48000" :disabled="support.has48k === false">48k（细节多，推荐）{{ support.has48k === false ? ' · 缺底模' : '' }}</option>
           <option :value="40000" :disabled="support.has40k === false">40k（更快，兼容好）{{ support.has40k === false ? ' · 缺底模' : '' }}</option>
         </select>
         <div class="muted small" v-if="support.has40k === false">40k 底模未随包提供，用 48k 即可。</div>
+        <div class="muted small" v-if="isResume">加训沿用该音色原来的采样率</div>
       </div>
 
       <div class="insp-sec">
-        <div class="row"><span>训练轮数</span><b class="mono">{{ epochs }}</b></div>
+        <div class="row"><span>{{ isResume ? '本次追加轮数' : '训练轮数' }}</span><b class="mono">{{ epochs }}</b></div>
         <Slider v-model="epochs" :min="20" :max="300" :step="10" />
+        <div class="muted small" v-if="isResume">在最新检查点的进度上继续跑这么多轮，不是总轮数</div>
 
         <div class="row"><span>批大小（显存）</span><b class="mono">{{ batch }}</b></div>
         <Slider v-model="batch" :min="1" :max="8" :step="1" />
@@ -290,6 +311,7 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
 }
 .exp-item:hover { border-color: var(--accent-line); background: var(--accent-soft); }
 .exp-item.on { border-color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.exp-item.disabled { opacity: .5; cursor: default; }
 .exp-radio { width: 13px; height: 13px; border-radius: 50%; border: 1.5px solid var(--muted-2, var(--line)); flex: 0 0 auto; }
 .exp-radio.on { border-color: var(--accent); background: radial-gradient(circle, var(--accent) 0 4px, transparent 4px); }
 .exp-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

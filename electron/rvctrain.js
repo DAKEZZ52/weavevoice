@@ -128,24 +128,40 @@ module.exports = function setupRvcTrain(ctx) {
     const root = rvcRoot();
     if (!root) return { ok: false, exps: [] };
     const dir = path.join(root, 'logs');
-    if (!fs.existsSync(dir)) return { ok: true, exps: [] };
+    const wdir = path.join(root, 'assets', 'weights');
     const exps = [];
-    for (const name of fs.readdirSync(dir)) {
-      const full = path.join(dir, name);
-      let st;
-      try { st = fs.statSync(full); } catch (_) { continue; }
-      if (!st.isDirectory()) continue;
-      const hasConfig = fs.existsSync(path.join(full, 'config.json'));
-      const ckpts = fs.readdirSync(full).filter((f) => /^G_.*\.pth$/.test(f));
-      const weights = path.join(root, 'assets', 'weights');
-      const finals = fs.existsSync(weights) ? fs.readdirSync(weights).filter((f) => f === name + '.pth') : [];
-      exps.push({
-        name, hasConfig,
-        ckptCount: ckpts.length,
-        canResume: ckpts.length > 0,
-        hasFinal: finals.length > 0,
-        mtime: st.mtimeMs
-      });
+    const seen = new Set();
+    if (fs.existsSync(dir)) {
+      for (const name of fs.readdirSync(dir)) {
+        const full = path.join(dir, name);
+        let st;
+        try { st = fs.statSync(full); } catch (_) { continue; }
+        if (!st.isDirectory()) continue;
+        const hasConfig = fs.existsSync(path.join(full, 'config.json'));
+        const ckpts = fs.readdirSync(full).filter((f) => /^G_.*\.pth$/.test(f));
+        const hasFinal = fs.existsSync(path.join(wdir, name + '.pth'));
+        if (!hasConfig && !ckpts.length && !hasFinal) continue; // 空文件夹/脏目录不显示
+        seen.add(name);
+        exps.push({
+          name, hasConfig,
+          ckptCount: ckpts.length,
+          canResume: ckpts.length > 0,
+          hasFinal,
+          fromWeight: false,
+          mtime: st.mtimeMs
+        });
+      }
+    }
+    // 只有最终权重、没有训练目录的音色（例如别人训练好发给你的 .pth）也要列出来，才能用「权重加训」
+    if (fs.existsSync(wdir)) {
+      for (const f of fs.readdirSync(wdir)) {
+        if (!/\.pth$/i.test(f)) continue;
+        const name = f.replace(/\.pth$/i, '');
+        if (seen.has(name)) continue;
+        let mt = 0;
+        try { mt = fs.statSync(path.join(wdir, f)).mtimeMs; } catch (_) {}
+        exps.push({ name, hasConfig: false, ckptCount: 0, canResume: false, hasFinal: true, fromWeight: true, mtime: mt });
+      }
     }
     exps.sort((a, b) => b.mtime - a.mtime);
     return { ok: true, exps };
@@ -157,73 +173,228 @@ module.exports = function setupRvcTrain(ctx) {
     return { ok: true };
   });
 
+  // 最新检查点文件名（与 RVC 的 utils.latest_checkpoint_path 同规则：取文件名里数字最大的）
+  function latestCkptName(expDir, prefix) {
+    try {
+      const list = fs.readdirSync(expDir).filter((f) => new RegExp('^' + prefix + '_.*\\.pth$').test(f));
+      if (!list.length) return '';
+      const num = (f) => parseInt((f.match(/\d+/) || ['0'])[0], 10) || 0;
+      list.sort((a, b) => num(b) - num(a));
+      return list[0];
+    } catch (_) { return ''; }
+  }
+
+  // 读检查点里的 epoch（save_checkpoint 把 epoch 存在 iteration 字段）；torch.load 一次 3~10 秒
+  function ckptIteration(exe, site, root, file) {
+    return new Promise((resolve) => {
+      const env = Object.assign({}, process.env, {
+        PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+        PATH: path.join(payloadRoot(), 'runtime') + ';' + process.env.PATH,
+        PYTHONPATH: site ? root + ';' + site : root
+      });
+      const code = "import torch,sys;c=torch.load(sys.argv[1],map_location='cpu',weights_only=False);print('ITER='+str(c.get('iteration') or 0))";
+      let out = '';
+      let p;
+      try { p = spawn(exe, ['-c', code, file], { cwd: root, env, windowsHide: true }); }
+      catch (_) { resolve(0); return; }
+      p.stdout.on('data', (d) => { out += String(d); });
+      p.stderr.on('data', (d) => { out += String(d); });
+      p.on('error', () => resolve(0));
+      p.on('close', () => { const m = /ITER=(\d+)/.exec(out); resolve(m ? Number(m[1]) : 0); });
+    });
+  }
+
+  // 把「只有最终权重 .pth」（别人训练好发来的）转成 train.train 能直接加载的预训练生成器完整检查点。
+  // 返回 { ok, sr, f0, version, updated, out }；需要在 RVC 的 python 环境里跑（有 torch）。
+  function convertWeightToFull(exe, site, root, weightFile, outFile) {
+    return new Promise((resolve) => {
+      const env = Object.assign({}, process.env, {
+        PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+        PATH: path.join(payloadRoot(), 'runtime') + ';' + process.env.PATH,
+        PYTHONPATH: site ? root + ';' + site : root
+      });
+      const script = path.join(__dirname, 'py', 'rvc_from_weight.py');
+      const preDir = path.join(root, 'assets', 'pretrained_v2');
+      let out = '';
+      let p;
+      try { p = spawn(exe, ['-u', script, weightFile, outFile, preDir], { cwd: root, env, windowsHide: true }); }
+      catch (_) { resolve({ ok: false, error: '无法启动 Python 转换权重' }); return; }
+      p.stdout.on('data', (d) => { out += String(d); });
+      p.stderr.on('data', (d) => { out += String(d); });
+      p.on('error', (e) => resolve({ ok: false, error: String((e && e.message) || e) }));
+      p.on('close', () => {
+        const lines = out.split(/\r?\n/).map((s) => s.trim()).filter((s) => s.startsWith('{'));
+        for (let i = lines.length - 1; i >= 0; i -= 1) {
+          try { const j = JSON.parse(lines[i]); resolve(j); return; } catch (_) {}
+        }
+        resolve({ ok: false, error: '转换最终权重失败：' + (out.slice(-200) || '未知') });
+      });
+    });
+  }
+
   ipcMain.handle('rvctrain:start', async (_e, opts) => {
     if (proc) return { ok: false, error: '已有任务在跑' };
+    if (ctx.isGpuBusy && ctx.isGpuBusy()) return { ok: false, error: '有其它任务在运行（翻唱/K歌），请等它结束再训练' };
     const root = rvcRoot();
     if (!root) return { ok: false, error: '还没装 RVC 环境' };
     if (!fs.existsSync(path.join(root, 'train', 'preprocess.py'))) return { ok: false, error: '当前 RVC 包不含训练组件' };
 
-    const inputDir = String(opts.inputDir || '');
-    const name = String(opts.name || '').trim().toLowerCase().replace(/[^a-z0-9_\-]/g, '');
-    if (!inputDir || !fs.existsSync(inputDir)) return { ok: false, error: '素材目录不存在' };
+    const resume = !!(opts && opts.resume);
+    const inputDir = String((opts && opts.inputDir) || '');
+    const name = String((opts && opts.name) || '').trim().toLowerCase().replace(/[^a-z0-9_\-]/g, '');
     if (!name) return { ok: false, error: '音色名只能用英文/数字/下划线' };
+    if (!resume && (!inputDir || !fs.existsSync(inputDir))) return { ok: false, error: '素材目录不存在' };
+    if (resume && inputDir && !fs.existsSync(inputDir)) return { ok: false, error: '新增素材目录不存在' };
 
-    const sr = Number(opts.sr) === 40000 ? 40000 : 48000;
-    const srWeights = path.join(root, 'assets', 'pretrained_v2', sr === 48000 ? 'f0G48k.pth' : 'f0G40k.pth');
-    if (!fs.existsSync(srWeights)) return { ok: false, error: '缺少 ' + (sr === 48000 ? '48k' : '40k') + ' 训练底模，请换另一个采样率' };
-    const epochs = Math.max(10, Math.min(500, Number(opts.epochs) || 120));
-    const batch = Math.max(1, Math.min(8, Number(opts.batch) || 3));
-    const np = Math.max(2, Math.min(12, Number(opts.threads) || 6));
     const expDir = path.join(root, 'logs', name);
-    fs.mkdirSync(expDir, { recursive: true });
+    const weightFile = path.join(root, 'assets', 'weights', name + '.pth');
+    const hasWeightFile = fs.existsSync(weightFile);
 
+    // 全新训练不能复用已有检查点/权重的音色名：RVC 的 train.py 会自动从该目录的最新检查点续跑，且最终会覆盖同名权重
+    if (!resume) {
+      const oldG = latestCkptName(expDir, 'G');
+      const oldD = latestCkptName(expDir, 'D');
+      if ((oldG && oldD) || hasWeightFile) {
+        return { ok: false, error: '音色「' + name + '」已经有模型权重或训练检查点。要给它增添数据请点左边「已有音色」选它加训；要用新素材从头训练请换一个音色名' };
+      }
+    }
+
+    let sr = Number(opts && opts.sr) === 40000 ? 40000 : 48000;
+    const batch = Math.max(1, Math.min(8, Number(opts && opts.batch) || 3));
+    const np = Math.max(2, Math.min(12, Number(opts && opts.threads) || 6));
+    const addEpochs = Math.max(10, Math.min(500, Number(opts && opts.epochs) || 120));
     const { exe, site } = pythonFor(root);
+
+    let gCkpt = '';
+    let dCkpt = '';
+    let baseEpoch = 0;
+    let fromWeight = false; // 只有最终权重、没有训练检查点：用新素材建数据集，再从该权重起步微调
+    let fullG = '';         // 由最终权重转换出的完整生成器检查点（作为 -pg 传给 train.train）
+    let backupWeight = '';  // fromWeight 模式下的原权重备份路径
+    if (resume) {
+      gCkpt = latestCkptName(expDir, 'G');
+      dCkpt = latestCkptName(expDir, 'D');
+      if (!gCkpt || !dCkpt) {
+        if (hasWeightFile) {
+          if (!inputDir || !fs.existsSync(inputDir)) {
+            return { ok: false, error: '「' + name + '」只有最终权重、没有训练检查点：加训需要选择新素材文件夹（会用这些素材训练并从该权重起步）' };
+          }
+          fromWeight = true;
+          baseEpoch = 0;
+        } else {
+          return { ok: false, error: '「' + name + '」没有可续训的检查点或权重文件' };
+        }
+      } else {
+        // 续训沿用该音色原来的采样率，避免和已有特征不匹配
+        try {
+          const old = JSON.parse(fs.readFileSync(path.join(expDir, 'config.json'), 'utf8'));
+          const oldSr = Number(old && old.data && old.data.sampling_rate);
+          if (oldSr === 40000 || oldSr === 48000) sr = oldSr;
+        } catch (_) {}
+        line('读取「' + name + '」检查点进度（' + gCkpt + '）…');
+        baseEpoch = await ckptIteration(exe, site, root, path.join(expDir, gCkpt));
+        if (!baseEpoch) return { ok: false, error: '读取检查点进度失败，无法续训' };
+      }
+    }
+    if (fromWeight) {
+      fs.mkdirSync(expDir, { recursive: true });
+      say('train', { percent: 3 });
+      line('读取最终权重「' + name + '.pth」，转换为可继续训练的生成器检查点…');
+      const outFull = path.join(expDir, 'from_weight_g.pth');
+      const info = await convertWeightToFull(exe, site, root, weightFile, outFull);
+      if (!info || !info.ok) return { ok: false, error: (info && info.error) || '最终权重转换失败' };
+      if (info.sr === 40000 || info.sr === 48000) sr = info.sr;
+      fullG = outFull;
+      line('权重转换完成：采样率 ' + sr + '，可用参数 ' + info.updated + '/' + info.keys);
+    }
     const srTag = sr === 48000 ? '48k' : '40k';
+    const srWeights = path.join(root, 'assets', 'pretrained_v2', sr === 48000 ? 'f0G48k.pth' : 'f0G40k.pth');
+    const srD = path.join(root, 'assets', 'pretrained_v2', sr === 48000 ? 'f0D48k.pth' : 'f0D40k.pth');
+    if (!resume && !fs.existsSync(srWeights)) return { ok: false, error: '缺少 ' + srTag + ' 训练底模，请换另一个采样率' };
+    if (fromWeight) {
+      if (!fs.existsSync(srWeights) || !fs.existsSync(srD)) return { ok: false, error: '缺少 ' + srTag + ' 训练底模（f0G/f0D），无法从最终权重加训' };
+      // 训练结束会覆盖同名权重，先把原权重备份到训练目录
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const backup = path.join(expDir, 'original_weight_' + stamp + '.pth');
+      try { fs.copyFileSync(weightFile, backup); backupWeight = backup; line('已备份原权重：' + backup); } catch (e) { return { ok: false, error: '备份原权重失败：' + (e.message || e) }; }
+    }
+    fs.mkdirSync(expDir, { recursive: true }); // 校验通过后再建目录
+    // RVC 的 train.py 从检查点里的 epoch 接着跑，-te 与 config.train.epochs 都是“绝对总轮数”
+    const totalEpochs = fromWeight ? addEpochs : (resume ? baseEpoch + addEpochs : addEpochs);
+
     canceled = false;
-    line('开始训练：' + name + ' / ' + srTag + ' / ' + epochs + ' 轮 / batch ' + batch);
+    if (resume) {
+      if (fromWeight) line('权重加训「' + name + '」：只有最终权重，用新素材训练，共 ' + totalEpochs + ' 轮（从该权重起步）');
+      else line('加训「' + name + '」：从 epoch ' + baseEpoch + ' 继续，追加 ' + addEpochs + ' 轮 → 目标 ' + totalEpochs + ' 轮' + (inputDir ? '；并入新素材 ' + inputDir : '；不新增素材'));
+    } else {
+      line('开始训练：' + name + ' / ' + srTag + ' / ' + totalEpochs + ' 轮 / batch ' + batch);
+    }
 
     try {
       let r = null;
-      if (resume) {
-        say('train', { percent: 45 });
-        line('续训模式：跳过切分与特征，从已有检查点继续');
-      } else {
-      // 1) 切分
-      say('slice', { percent: 5 });
-      line('① 切分素材（3.7 秒片段 → ' + srTag + '）');
-      r = await run(exe, ['-u', '-m', 'train.preprocess', inputDir, String(sr), String(np), expDir, 'False', '3.7'], root, site,
-        (l) => { if (/切分|切片|完成|失败|Error|Traceback/.test(l)) line(l); });
-      if (canceled) return { ok: false, error: '已取消' };
-      if (r.code !== 0) return { ok: false, error: '切分失败：' + r.out.slice(-300) };
+      const needDataSteps = !resume || !!inputDir;
+      if (needDataSteps) {
+        // 1) 切分
+        // 注意：RVC 的 preprocess 切片文件名是按“素材目录内序号”生成的（0_1.wav、1_1.wav…），
+        // 加训直接切进旧实验目录会覆盖旧切片；所以续训 + 新素材先切到临时目录，
+        // 再带唯一前缀挪进正式目录（0_gt_wavs 与 1_16k_wavs 同名配对）。
+        const mergeStage = resume && !fromWeight;
+        const stageDir = mergeStage ? path.join(expDir, '_incoming_' + Date.now()) : expDir;
+        if (mergeStage) fs.mkdirSync(stageDir, { recursive: true });
+        say('slice', { percent: 5 });
+        line((resume && !fromWeight ? '① 新素材切分并入「' + name + '」' : '① 切分素材') + '（3.7 秒片段 → ' + srTag + '）');
+        r = await run(exe, ['-u', '-m', 'train.preprocess', inputDir, String(sr), String(np), stageDir, 'False', '3.7'], root, site,
+          (l) => { if (/切分|切片|完成|失败|Error|Traceback/.test(l)) line(l); });
+        if (canceled) return { ok: false, error: '已取消' };
+        if (r.code !== 0) return { ok: false, error: '切分失败：' + r.out.slice(-300) };
+        if (mergeStage) {
+          const prefix = 'add' + Date.now().toString(36) + '_';
+          let moved = 0;
+          for (const sub of ['0_gt_wavs', '1_16k_wavs']) {
+            const srcSub = path.join(stageDir, sub);
+            const dstSub = path.join(expDir, sub);
+            if (!fs.existsSync(srcSub)) continue;
+            fs.mkdirSync(dstSub, { recursive: true });
+            for (const f of fs.readdirSync(srcSub)) {
+              if (!/\.wav$/i.test(f)) continue;
+              fs.copyFileSync(path.join(srcSub, f), path.join(dstSub, prefix + f));
+              moved += 1;
+            }
+          }
+          try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch (_) {}
+          if (!moved) return { ok: false, error: '新素材没有切出可用的切片（可能全是静音或太短）' };
+          line('新素材已并入：' + prefix + '*.wav（' + moved + ' 个文件，旧切片保留）');
+        }
 
-      // 2) F0（音高）
-      say('f0', { percent: 20 });
-      line('② 提取音高（rmvpe）');
-      r = await run(exe, ['-u', '-m', 'train.dataset.extract_f0', 'cuda', '1', '0', '0', expDir, 'True'], root, site,
-        (l) => { if (/F0|完成|失败/.test(l)) line(l); });
-      if (canceled) return { ok: false, error: '已取消' };
-      if (r.code !== 0) return { ok: false, error: '音高提取失败：' + r.out.slice(-300) };
+        // 2) F0（音高）——脚本会自动跳过已有特征的旧切片
+        say('f0', { percent: 20 });
+        line('② 提取音高（rmvpe，已有特征的旧切片自动跳过）');
+        r = await run(exe, ['-u', '-m', 'train.dataset.extract_f0', 'cuda', '1', '0', '0', expDir, 'True'], root, site,
+          (l) => { if (/F0|完成|失败/.test(l)) line(l); });
+        if (canceled) return { ok: false, error: '已取消' };
+        if (r.code !== 0) return { ok: false, error: '音高提取失败：' + r.out.slice(-300) };
 
-      // 3) HuBERT 特征
-      say('feature', { percent: 35 });
-      line('③ 提取音色特征（HuBERT）');
-      r = await run(exe, ['-u', '-m', 'train.dataset.extract_hubert_feature', 'cuda', '1', '0', '0', expDir, 'v2', 'True'], root, site,
-        (l) => { if (/HuBERT|完成|失败/.test(l)) line(l); });
-      if (canceled) return { ok: false, error: '已取消' };
-      if (r.code !== 0) return { ok: false, error: '特征提取失败：' + r.out.slice(-300) };
-
+        // 3) HuBERT 特征
+        say('feature', { percent: 35 });
+        line('③ 提取音色特征（HuBERT，已有特征的旧切片自动跳过）');
+        r = await run(exe, ['-u', '-m', 'train.dataset.extract_hubert_feature', 'cuda', '1', '0', '0', expDir, 'v2', 'True'], root, site,
+          (l) => { if (/HuBERT|完成|失败/.test(l)) line(l); });
+        if (canceled) return { ok: false, error: '已取消' };
+        if (r.code !== 0) return { ok: false, error: '特征提取失败：' + r.out.slice(-300) };
       }
-      // 4) 训练
-      const meta = resume ? { total: 0, usable: 0, miss: 0 } : writeFilelistAndConfig(root, expDir, { name, sr, epochs, batch });
+      // 4) 训练：每次重写 filelist（含旧 + 新切片）与 config（绝对轮数）
+      const meta = writeFilelistAndConfig(root, expDir, { name, sr, epochs: totalEpochs, batch });
       line('素材 ' + meta.total + ' 段，可用 ' + meta.usable + ' 段' + (meta.miss ? ('，缺特征 ' + meta.miss) : ''));
       say('train', { percent: 45 });
-      line('④ 开始训练，共 ' + epochs + ' 轮（每 5 轮存档）');
+      line('④ 开始训练，共 ' + totalEpochs + ' 轮（每 5 轮存档）' + (resume && !fromWeight ? '；从 ' + baseEpoch + ' 轮接着跑' : (fromWeight ? '；从最终权重起步' : '')));
+      const pgArg = fromWeight ? fullG : (resume ? path.join('logs', name, gCkpt) : ('assets/pretrained_v2/f0G' + srTag + '.pth'));
+      const pdArg = fromWeight ? ('assets/pretrained_v2/f0D' + srTag + '.pth') : (resume ? path.join('logs', name, dCkpt) : ('assets/pretrained_v2/f0D' + srTag + '.pth'));
       const trainArgs = (bs) => ['-u', '-m', 'train.train',
         '-e', name, '-sr', srTag, '-f0', '1', '-bs', String(bs), '-g', '0',
-        '-te', String(epochs), '-se', '5',
-        '-pg', resume ? path.join('logs', name, 'G_latest.pth') : ('assets/pretrained_v2/f0G' + srTag + '.pth'),
-        '-pd', resume ? path.join('logs', name, 'D_latest.pth') : ('assets/pretrained_v2/f0D' + srTag + '.pth'),
-        '-l', '1', '-c', '0', '-sw', '1', '-v', 'v2'];
+        '-te', String(totalEpochs), '-se', '5',
+        '-pg', pgArg,
+        '-pd', pdArg,
+        '-l', '1', '-c', '0', '-sw', resume ? '0' : '1', '-v', 'v2'];
       r = await run(exe, trainArgs(batch), root, site,
         (l) => { if (/轮次|loss|保存|完成|失败/.test(l)) line(l); });
       // 显存不足：自动降一档重试一次
@@ -236,7 +407,7 @@ module.exports = function setupRvcTrain(ctx) {
       if (canceled) return { ok: false, error: '已取消' };
       if (r.code !== 0) return { ok: false, error: '训练失败：' + r.out.slice(-400) };
 
-      // 5) 索引
+      // 5) 索引（按全部切片重建）
       say('index', { percent: 92 });
       line('⑤ 生成检索索引');
       r = await run(exe, ['-u', '-m', 'train.train_index', name, 'v2', path.join(root, 'assets', 'indices'), String(np), 'auto'], root, site,
@@ -247,12 +418,14 @@ module.exports = function setupRvcTrain(ctx) {
       const idxDir = path.join(root, 'assets', 'indices');
       const idx = fs.existsSync(idxDir) ? fs.readdirSync(idxDir).filter((f) => f.startsWith(name) && f.endsWith('.index')).sort().pop() : '';
       say('done', { percent: 100 });
-      line('训练完成：' + (fs.existsSync(pth) ? pth : '(未找到 .pth)') + (idx ? (' ｜ 索引 ' + idx) : ''));
-      try { ctx.notifyDone && ctx.notifyDone('训练完成', name + ' 训练结束，可以去翻唱页试听'); } catch (_) {}
-      return { ok: true, model: pth, index: idx ? path.join(idxDir, idx) : '', exp: name };
+      line((fromWeight ? '权重加训完成：' : (resume ? '加训完成：' : '训练完成：')) + (fs.existsSync(pth) ? pth : '(未找到 .pth)') + (idx ? (' ｜ 索引 ' + idx) : ''));
+      try { ctx.notifyDone && ctx.notifyDone(resume ? '加训完成' : '训练完成', name + (resume ? ' 加训结束' : ' 训练结束') + '，可以去翻唱页试听'); } catch (_) {}
+      return { ok: true, model: pth, index: idx ? path.join(idxDir, idx) : '', exp: name, resume, fromWeight, baseEpoch, totalEpochs, addedEpochs: addEpochs, addedDir: inputDir || '', backup: backupWeight };
     } catch (err) {
       line('异常：' + String(err.message || err));
       return { ok: false, error: String(err.message || err) };
     }
   });
+
+  return { isBusy: () => !!proc };
 };

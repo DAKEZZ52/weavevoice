@@ -1,5 +1,11 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
+import Slider from '../components/Slider.vue';
+import {
+  audioState, BUFFER_OPTIONS, bufferFrames, bufferLabel, estimateLatencyMs,
+  loadAudioState, refreshAudioDevices, resetAudioSettings, probeAudioBackend,
+  guessDeviceType, isBluetooth
+} from '../audio';
 
 defineProps({ voicesCount: { type: Number, default: 0 } });
 
@@ -14,6 +20,182 @@ const patchUrl = ref('');
 const patchSaved = ref(false);
 const playing = ref('');
 const audioEl = ref(null);
+const singCache = ref({ ok: false, root: '', items: [], totalMB: 0 });
+
+// ---------- 音频输入输出 ----------
+const audio = audioState.settings;
+const audioCard = ref(null);
+const audioMsg = ref('');
+const audioErr = ref('');
+const toneBusy = ref(false);
+const meterOn = ref(false);
+const meterLevel = ref(0);
+const meterPeak = ref(0);
+let meterCtx = null;
+let meterStream = null;
+let meterSrc = null;
+let meterRaf = 0;
+let audioSaveTimer = null;
+let audioReady = false;
+
+const asioAvailable = computed(() => !!(audioState.probe && audioState.probe.sounddevice && (audioState.probe.asio || []).length));
+const asioReason = computed(() => {
+  const p = audioState.probe;
+  if (!p) return '正在检测音频后端…';
+  if (!p.sounddevice) return 'ASIO 不可用：' + (p.reason || 'payload 的 Python 未安装 sounddevice（可选）');
+  if (!(p.asio || []).length) return 'ASIO 不可用：系统没有 ASIO 驱动（或未安装 ASIO 声卡驱动）';
+  return '';
+});
+const btHint = computed(() => {
+  const outs = audioState.outputs.find((d) => d.deviceId === audio.outputId);
+  const ins = audioState.inputs.find((d) => d.deviceId === audio.inputId);
+  const names = [outs && outs.label, ins && ins.label].filter(Boolean);
+  if (names.some((n) => isBluetooth(n))) return '当前选了蓝牙设备：蓝牙会有 100~300ms 额外延迟，跟唱/评分建议用有线耳机。';
+  return '';
+});
+
+watch(audioState.settings, () => {
+  if (!audioReady) return;
+  if (audioSaveTimer) clearTimeout(audioSaveTimer);
+  audioSaveTimer = setTimeout(() => { saveAudioPatch(JSON.parse(JSON.stringify(audioState.settings))); }, 350);
+}, { deep: true });
+
+async function saveAudioPatch(patch) {
+  try {
+    const r = await window.api.audioSet(patch);
+    if (r && r.ok === false) audioErr.value = r.error || '保存失败';
+  } catch (e) { audioErr.value = String(e.message || e); }
+}
+
+async function refreshAudioList() {
+  await refreshAudioDevices();
+  if (audioState.devicesError) audioErr.value = audioState.devicesError;
+  else audioMsg.value = '设备列表已刷新（输入 ' + audioState.inputs.length + ' 个 · 输出 ' + audioState.outputs.length + ' 个）';
+}
+
+async function checkAsio() {
+  audioMsg.value = '正在检测音频后端…';
+  await probeAudioBackend();
+  audioMsg.value = asioAvailable.value ? '检测到可用 ASIO 后端' : asioReason.value;
+}
+
+async function resetAudio() {
+  stopMeter();
+  await resetAudioSettings();
+  audioState.audioFocus = false;
+  audioMsg.value = '已恢复默认音频设置';
+}
+
+async function onDeviceChange() {
+  await refreshAudioDevices();
+  let changed = false;
+  if (audio.outputId && !audioState.outputs.some((d) => d.deviceId === audio.outputId)) {
+    audio.outputId = '';
+    changed = true;
+    audioMsg.value = '输出设备已断开，自动回退到系统默认输出';
+  }
+  if (audio.inputId && !audioState.inputs.some((d) => d.deviceId === audio.inputId)) {
+    audio.inputId = '';
+    changed = true;
+    audioMsg.value = (audioMsg.value ? audioMsg.value + '；' : '') + '输入设备已断开，自动回退到系统默认输入';
+  }
+  if (!changed) audioMsg.value = '设备有变化，列表已刷新';
+}
+
+let toneCtx = null;
+async function testTone() {
+  if (toneBusy.value) return;
+  toneBusy.value = true;
+  audioErr.value = '';
+  audioMsg.value = '';
+  try {
+    if (toneCtx) { try { await toneCtx.close(); } catch (_) {} toneCtx = null; }
+    const sr = Number(audio.sampleRate) || 48000;
+    const hint = audio.bufferSize === 'low' ? 'interactive' : (audio.bufferSize === 'stable' ? 'playback' : 'balanced');
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    toneCtx = new Ctx({ sampleRate: sr, latencyHint: hint });
+    if (typeof toneCtx.setSinkId === 'function') {
+      try { await toneCtx.setSinkId(audio.outputId || ''); }
+      catch (e) {
+        audioMsg.value = '所选输出设备打不开，已回退系统默认：' + String(e.message || e);
+        try { await toneCtx.setSinkId(''); } catch (_) {}
+      }
+    }
+    await toneCtx.resume();
+    const osc = toneCtx.createOscillator();
+    const gain = toneCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = 440;
+    gain.gain.value = 0.1;
+    osc.connect(gain);
+    gain.connect(toneCtx.destination);
+    osc.start();
+    setTimeout(() => { try { osc.stop(); toneCtx.close(); } catch (_) {} toneCtx = null; toneBusy.value = false; }, 1200);
+    audioMsg.value = '已向所选输出发送测试音（440Hz，1.2 秒）';
+  } catch (e) {
+    toneBusy.value = false;
+    audioErr.value = '测试音失败：' + String(e.message || e);
+  }
+}
+
+async function startMeter() {
+  stopMeter();
+  audioErr.value = '';
+  audioMsg.value = '';
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { audioErr.value = '当前环境不支持麦克风采集'; return; }
+  try {
+    const constraints = {
+      audio: {
+        deviceId: audio.inputId ? { exact: audio.inputId } : undefined,
+        echoCancellation: false, noiseSuppression: false, autoGainControl: false,
+        channelCount: Number(audio.inputChannels) || 1,
+        sampleRate: Number(audio.sampleRate) || 48000
+      }, video: false
+    };
+    meterStream = await navigator.mediaDevices.getUserMedia(constraints);
+    await refreshAudioDevices();
+    const sr = Number(audio.sampleRate) || 48000;
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    meterCtx = new Ctx({ sampleRate: sr, latencyHint: 'interactive' });
+    meterSrc = meterCtx.createMediaStreamSource(meterStream);
+    const an = meterCtx.createAnalyser();
+    an.fftSize = 1024;
+    meterSrc.connect(an);
+    const buf = new Uint8Array(an.fftSize);
+    const loop = () => {
+      an.getByteTimeDomainData(buf);
+      let sum = 0; let peak = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        const v = (buf[i] - 128) / 128;
+        sum += v * v;
+        if (Math.abs(v) > peak) peak = Math.abs(v);
+      }
+      meterLevel.value = Math.min(1, Math.sqrt(sum / buf.length) * 3);
+      meterPeak.value = peak;
+      meterRaf = requestAnimationFrame(loop);
+    };
+    loop();
+    meterOn.value = true;
+    audioMsg.value = '输入电平表已开启：对着麦克风说话，看电平条';
+  } catch (e) {
+    stopMeter();
+    const name = e && e.name;
+    audioErr.value = '打开输入设备失败：' + (name === 'NotFoundError' ? '找不到麦克风/输入设备' : (name === 'NotAllowedError' ? '麦克风权限被拒绝' : String(e.message || e)));
+  }
+}
+
+function stopMeter() {
+  if (meterRaf) { cancelAnimationFrame(meterRaf); meterRaf = 0; }
+  try { if (meterSrc) meterSrc.disconnect(); } catch (_) {}
+  meterSrc = null;
+  try { if (meterStream) meterStream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+  meterStream = null;
+  try { if (meterCtx) meterCtx.close(); } catch (_) {}
+  meterCtx = null;
+  meterOn.value = false;
+  meterLevel.value = 0;
+  meterPeak.value = 0;
+}
 
 const totalModelMB = computed(() => (rvc.value.models || []).reduce((s, m) => s + (m.sizeMB || 0), 0));
 const totalOutMB = computed(() => outputs.value.reduce((s, f) => s + (f.sizeMB || 0), 0));
@@ -48,8 +230,24 @@ async function refreshOutputs() {
 }
 
 async function refresh() {
-  await Promise.all([refreshRvc(), refreshOutputs()]);
+  await Promise.all([refreshRvc(), refreshOutputs(), refreshSing()]);
 }
+
+async function refreshSing() {
+  try {
+    const r = await window.api.singCacheInfo();
+    if (r && r.ok) singCache.value = r;
+  } catch (e) { error.value = String(e.message || e); }
+}
+
+async function clearSingCache() {
+  if (!confirm('清理 K歌 缓存（分离后的伴奏 / AI 人声 / 解码的歌曲副本）？不影响原歌曲和已导出的成品。')) return;
+  const r = await window.api.singClearCache();
+  if (r && r.ok) { await refreshSing(); error.value = 'K歌 缓存已清空'; setTimeout(() => { error.value = ''; }, 3000); }
+  else error.value = (r && r.error) || '清理失败';
+}
+
+function openSingDir() { window.api.singOpenDir({}); }
 
 async function pruneAll() {
   if (!confirm('删除所有历史检查点（_eNN_sMM 结尾的 .pth）？只保留最终模型。')) return;
@@ -111,12 +309,115 @@ onMounted(async () => {
     if (cfg && cfg.patchUrl) patchUrl.value = cfg.patchUrl;
   } catch (_) {}
   await refresh();
+  // 音频设置
+  await loadAudioState();
+  audioReady = true;
+  if (!audioState.probe) probeAudioBackend();
+  if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+    navigator.mediaDevices.addEventListener('devicechange', onDeviceChange);
+  }
+  if (audioState.audioFocus) {
+    audioState.audioFocus = false;
+    await nextTick();
+    try { audioCard.value && audioCard.value.scrollIntoView({ block: 'start', behavior: 'smooth' }); } catch (_) {}
+  }
+});
+
+onUnmounted(() => {
+  stopMeter();
+  if (audioSaveTimer) { clearTimeout(audioSaveTimer); audioSaveTimer = null; }
+  try { toneCtx && toneCtx.close(); } catch (_) {}
+  if (navigator.mediaDevices && navigator.mediaDevices.removeEventListener) {
+    navigator.mediaDevices.removeEventListener('devicechange', onDeviceChange);
+  }
 });
 </script>
 
 <template>
   <div class="settings-daw">
     <main class="settings-main">
+      <section class="card" id="audio-card" ref="audioCard">
+        <div class="head">
+          <span>音频</span>
+          <div class="head-actions">
+            <span class="muted">{{ audio.sampleRate }} Hz · {{ bufferLabel(audio.bufferSize) }} · ~{{ estimateLatencyMs(audio) }} ms</span>
+            <button class="btn mini" @click="refreshAudioList">刷新设备</button>
+            <button class="btn mini" @click="resetAudio">恢复默认</button>
+          </div>
+        </div>
+        <div class="audio-grid">
+          <label class="al">后端</label>
+          <div class="av">
+            <select v-model="audio.backend" class="sel">
+              <option value="system">系统默认（WASAPI 共享）</option>
+              <option value="asio" :disabled="!asioAvailable">ASIO{{ asioAvailable ? '（低延迟 / 独占）' : '（当前环境不可用）' }}</option>
+            </select>
+            <div class="muted small" v-if="!asioAvailable">{{ asioReason }}</div>
+          </div>
+
+          <label class="al">输出设备</label>
+          <select v-model="audio.outputId" class="sel">
+            <option value="">系统默认输出</option>
+            <option v-for="d in audioState.outputs" :key="d.deviceId" :value="d.deviceId">{{ d.label }}{{ guessDeviceType(d.label) ? ' · ' + guessDeviceType(d.label) : '' }}</option>
+          </select>
+
+          <label class="al">输入设备</label>
+          <select v-model="audio.inputId" class="sel">
+            <option value="">系统默认输入</option>
+            <option v-for="d in audioState.inputs" :key="d.deviceId" :value="d.deviceId">{{ d.label }}{{ guessDeviceType(d.label) ? ' · ' + guessDeviceType(d.label) : '' }}</option>
+          </select>
+
+          <label class="al">采样率</label>
+          <select v-model.number="audio.sampleRate" class="sel">
+            <option :value="44100">44.1 kHz</option>
+            <option :value="48000">48 kHz</option>
+          </select>
+
+          <label class="al">缓冲档位</label>
+          <select v-model="audio.bufferSize" class="sel">
+            <option v-for="b in BUFFER_OPTIONS" :key="b.id" :value="b.id">{{ b.label }}（{{ b.frames }} 帧）</option>
+          </select>
+
+          <label class="al">输出声道</label>
+          <select v-model.number="audio.outputChannels" class="sel">
+            <option :value="2">立体声（2）</option>
+            <option :value="1">单声道（1）</option>
+          </select>
+
+          <label class="al">输入声道</label>
+          <select v-model.number="audio.inputChannels" class="sel">
+            <option :value="1">单声道（1）</option>
+            <option :value="2">立体声（2）</option>
+          </select>
+
+          <label class="al">延迟校准</label>
+          <div class="av">
+            <div class="offset-row">
+              <Slider v-model="audio.latencyOffsetMs" :min="-200" :max="200" :step="5" />
+              <input class="num" type="number" min="-200" max="200" step="5" v-model.number="audio.latencyOffsetMs" />
+              <span class="muted small">ms</span>
+            </div>
+            <div class="muted small">麦克风延迟补偿：-200 ~ +200 ms</div>
+          </div>
+        </div>
+
+        <div class="audio-actions">
+          <button class="btn mini" :disabled="toneBusy" @click="testTone">{{ toneBusy ? '播放中…' : '测试输出' }}</button>
+          <button class="btn mini" @click="meterOn ? stopMeter() : startMeter()">{{ meterOn ? '停止电平' : '测输入电平' }}</button>
+          <div class="meter"><div class="meter-fill" :style="{ width: Math.round(meterLevel * 100) + '%' }"></div></div>
+          <label class="chk"><input type="checkbox" v-model="audio.monitor" /> 输入监听</label>
+          <button class="btn mini" @click="checkAsio">检测 ASIO</button>
+        </div>
+        <div class="muted small" v-if="audioMsg">{{ audioMsg }}</div>
+        <div class="alert" v-if="audioErr">{{ audioErr }}</div>
+
+        <div class="route-note">
+          <div><b>机架接法</b>：输出选虚拟声卡播放设备（CABLE Input / VoiceMeeter Input）→ 机架 / OBS 的输入选它，就能收到伴奏、AI 人声和跟唱；机架输出选虚拟设备（CABLE Output / VoiceMeeter Output）→ 织声的输入选它，机架处理过的声音进来做音高和评分。</div>
+          <div><b>ASIO 提示</b>：ASIO 通常独占。机架占着 ASIO 驱动时织声不能再开同一个 ASIO 设备，请改用「系统默认（WASAPI 共享）」或虚拟声卡回路。</div>
+          <div class="bt" v-if="btHint">{{ btHint }}</div>
+        </div>
+      </section>
+
       <section class="card">
         <div class="head">
           <span>RVC 模型</span>
@@ -171,6 +472,27 @@ onMounted(async () => {
         <audio ref="audioEl" style="display: none"></audio>
       </section>
 
+      <section class="card">
+        <div class="head">
+          <span>K歌 缓存</span>
+          <div class="head-actions">
+            <span class="muted">{{ (singCache.items || []).length }} 首 · {{ singCache.totalMB || 0 }} MB</span>
+            <button class="btn mini" @click="openSingDir">打开目录</button>
+            <button class="btn mini" :disabled="busy === 'sing'" @click="refreshSing">刷新</button>
+            <button class="btn mini danger" @click="clearSingCache">清理缓存</button>
+          </div>
+        </div>
+        <div class="list" v-if="(singCache.items || []).length">
+          <div v-for="s in singCache.items" :key="s.id" class="row">
+            <span class="badge">K歌</span>
+            <span class="name mono" :title="s.id">{{ s.id }}</span>
+            <span class="meta">{{ s.sizeMB }} MB</span>
+          </div>
+        </div>
+        <div class="empty" v-else><b>还没有 K歌 缓存</b>在 K歌 页选一首歌、点「准备音轨」后，这里会多一首（含分离的伴奏与 AI 人声）。</div>
+        <div class="foot muted" v-if="singCache.root">缓存目录：<span class="mono">{{ singCache.root }}</span></div>
+      </section>
+
       <div class="alert" v-if="error">{{ error }}</div>
     </main>
 
@@ -214,4 +536,19 @@ onMounted(async () => {
 .btn.wide { width: 100%; }
 .btn.danger { color: var(--err); }
 .small { font-size: 11px; }
+
+/* 音频设置 */
+.audio-grid { display: grid; grid-template-columns: 96px minmax(0, 1fr); gap: 8px 12px; align-items: center; padding: 10px 12px 4px; }
+.audio-grid .al { font-size: 12px; color: var(--muted); }
+.audio-grid .av { display: flex; flex-direction: column; gap: 4px; }
+.offset-row { display: flex; align-items: center; gap: 8px; }
+.offset-row .num { width: 66px; text-align: right; font-family: var(--mono, monospace); font-size: 12px; padding: 2px 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--text); }
+.audio-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px 4px; }
+.meter { width: 160px; height: 10px; border-radius: 5px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; }
+.meter-fill { height: 100%; background: var(--accent); transition: width 60ms linear; }
+.chk { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-soft); }
+.route-note { padding: 8px 12px 12px; font-size: 11.5px; line-height: 1.7; color: var(--muted); border-top: 1px solid var(--line-soft, var(--line)); display: flex; flex-direction: column; gap: 4px; }
+.route-note b { color: var(--text-soft); }
+.route-note .bt { color: #d8a13a; }
+#audio-card { scroll-margin-top: 8px; }
 </style>

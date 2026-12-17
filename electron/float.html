@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;">
+<title>悬浮歌词</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; overflow: hidden; user-select: none; font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif; }
+  #card {
+    box-sizing: border-box; width: 100vw; height: 100vh; padding: 10px 14px;
+    border-radius: 14px; background: rgba(22, 22, 26, .80); color: #fff;
+    display: flex; flex-direction: column; justify-content: center; gap: 4px;
+    -webkit-app-region: drag; border: 1px solid rgba(255, 255, 255, .12);
+  }
+  .top { display: flex; align-items: center; gap: 8px; font-size: 11px; color: rgba(255, 255, 255, .6); }
+  .top .song { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ctrl { display: flex; gap: 4px; -webkit-app-region: no-drag; }
+  .ctrl button { background: rgba(255, 255, 255, .12); color: #fff; border: 0; border-radius: 6px; font-size: 11px; padding: 2px 8px; cursor: pointer; }
+  #cur { font-size: 21px; font-weight: 700; color: #ffb17a; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.3; }
+  #cur .fw { color: rgba(255, 255, 255, .45); }
+  #cur .fw.sung { color: #ffb17a; }
+  #cur .fw.on { color: #ffb17a; text-shadow: 0 0 10px rgba(255, 138, 61, .65); }
+  #next { font-size: 12px; color: rgba(255, 255, 255, .55); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; height: 16px; }
+  .bar { height: 3px; background: rgba(255, 255, 255, .14); border-radius: 2px; overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0%; background: #ff8a3d; }
+  body.locked #card { border-color: rgba(255, 138, 61, .55); }
+</style>
+</head>
+<body>
+<div id="card">
+  <div class="top">
+    <span class="song" id="song">织声 · 悬浮歌词</span>
+    <span id="time"></span>
+    <span class="ctrl">
+      <button id="lock" title="锁定后鼠标穿透">锁定</button>
+      <button id="close" title="关闭">×</button>
+    </span>
+  </div>
+  <div id="cur">悬浮歌词已就绪</div>
+  <div id="next"></div>
+  <div class="bar"><i id="fill"></i></div>
+</div>
+<script>
+(function () {
+  const wapi = window.api || {};
+  const $ = (id) => document.getElementById(id);
+  let locked = false;
+
+  function setLocked(v) {
+    locked = !!v;
+    $('lock').textContent = locked ? '解锁' : '锁定';
+    document.body.classList.toggle('locked', locked);
+  }
+  function render(s) {
+    const st = s || {};
+    const song = st.songName || '';
+    $('song').textContent = song ? (song + (st.playing ? '' : ' · 暂停')) : '织声 · 悬浮歌词';
+    const cur = $('cur');
+    if (Array.isArray(st.words) && st.words.length) {
+      const wi = Number(st.wordIndex);
+      const frag = document.createDocumentFragment();
+      for (let i = 0; i < st.words.length; i += 1) {
+        const sp = document.createElement('span');
+        sp.className = 'fw' + (i === wi ? ' on' : (i < wi ? ' sung' : ''));
+        sp.textContent = st.words[i].w || '';
+        frag.appendChild(sp);
+      }
+      cur.textContent = '';
+      cur.appendChild(frag);
+    } else {
+      cur.textContent = st.lineText || (st.playing ? '…' : '未在播放');
+    }
+    $('next').textContent = st.nextLine || '';
+    const p = Math.max(0, Math.min(1, Number(st.progress) || 0));
+    $('fill').style.width = Math.round(p * 100) + '%';
+    $('time').textContent = st.timeText || '';
+  }
+
+  async function init() {
+    try {
+      const st = await wapi.floatState();
+      setLocked(st && st.locked);
+    } catch (_) {}
+    try {
+      wapi.on('float:state', render);
+      wapi.on('float:status', (st) => { if (st) setLocked(st.locked); });
+    } catch (_) {}
+    $('lock').addEventListener('click', async () => {
+      try { const r = await wapi.floatSetLock(!locked); setLocked(r && r.locked); } catch (_) {}
+    });
+    $('close').addEventListener('click', () => { try { wapi.floatClose(); } catch (_) {} });
+    render({});
+  }
+  init();
+})();
+</script>
+</body>
+</html>

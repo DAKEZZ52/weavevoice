@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const channels = ['phase', 'log', 'download-progress', 'install-progress', 'batch:item', 'batch:done',
-  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log'];
+  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log', 'sing:progress', 'audio:asio-event', 'float:state', 'float:status'];
 
 contextBridge.exposeInMainWorld('api', {
   state: () => ipcRenderer.invoke('state'),
@@ -52,6 +52,47 @@ contextBridge.exposeInMainWorld('api', {
   coverHistory: () => ipcRenderer.invoke('cover-history'),
   coverBoost: (opts) => ipcRenderer.invoke('cover-boost', opts),
   rvcTrainSupport: () => ipcRenderer.invoke('rvctrain:support'),
+  // K歌
+  singImport: () => ipcRenderer.invoke('sing:import'),
+  singImportPath: (payload) => ipcRenderer.invoke('sing:importPath', payload),
+  singImportLrc: (payload) => ipcRenderer.invoke('sing:importLrc', payload),
+  singImportLrcPath: (payload) => ipcRenderer.invoke('sing:importLrcPath', payload),
+  singSetLrc: (payload) => ipcRenderer.invoke('sing:setLrc', payload),
+  singLoad: (payload) => ipcRenderer.invoke('sing:load', payload),
+  singPrepare: (payload) => ipcRenderer.invoke('sing:prepare', payload),
+  singCancel: () => ipcRenderer.invoke('sing:cancel'),
+  singSaveMix: (payload) => ipcRenderer.invoke('sing:saveMix', payload),
+  singCacheInfo: () => ipcRenderer.invoke('sing:cacheInfo'),
+  singClearCache: () => ipcRenderer.invoke('sing:clearCache'),
+  singOpenDir: (payload) => ipcRenderer.invoke('sing:openDir', payload),
+  singSearchLrc: (payload) => ipcRenderer.invoke('sing:searchLrc', payload),
+  singFetchLrc: (payload) => ipcRenderer.invoke('sing:fetchLrc', payload),
+  // 舞台跟唱（阶段 2）
+  singTargetF0: (payload) => ipcRenderer.invoke('sing:targetF0', payload),
+  singRecStart: (payload) => ipcRenderer.invoke('sing:recStart', payload),
+  singRecChunk: (payload) => ipcRenderer.invoke('sing:recChunk', payload),
+  singRecFinish: (payload) => ipcRenderer.invoke('sing:recFinish', payload),
+  singRecCancel: (payload) => ipcRenderer.invoke('sing:recCancel', payload),
+  singScore: (payload) => ipcRenderer.invoke('sing:score', payload),
+  singHistory: () => ipcRenderer.invoke('sing:history'),
+  singHistoryClear: () => ipcRenderer.invoke('sing:historyClear'),
+  singHistoryDelete: (payload) => ipcRenderer.invoke('sing:historyDelete', payload),
+  singExportRec: (payload) => ipcRenderer.invoke('sing:exportRec', payload),
+  singRenderSlow: (payload) => ipcRenderer.invoke('sing:renderSlow', payload),
+  // 音频输入输出设置
+  audioGet: () => ipcRenderer.invoke('audio:get'),
+  audioSet: (patch) => ipcRenderer.invoke('audio:set', patch),
+  audioReset: () => ipcRenderer.invoke('audio:reset'),
+  audioProbe: () => ipcRenderer.invoke('audio:probe'),
+  audioAsioStart: (payload) => ipcRenderer.invoke('audio:asioStart', payload),
+  audioAsioStop: () => ipcRenderer.invoke('audio:asioStop'),
+  // 悬浮歌词窗口
+  floatOpen: () => ipcRenderer.invoke('float:open'),
+  floatClose: () => ipcRenderer.invoke('float:close'),
+  floatToggle: () => ipcRenderer.invoke('float:toggle'),
+  floatState: () => ipcRenderer.invoke('float:state'),
+  floatSetLock: (locked) => ipcRenderer.invoke('float:setLock', { locked: !!locked }),
+  floatUpdate: (payload) => ipcRenderer.invoke('float:update', payload),
   rvcTrainStart: (opts) => ipcRenderer.invoke('rvctrain:start', opts),
   rvcTrainCancel: () => ipcRenderer.invoke('rvctrain:cancel'),
   rvcTrainList: () => ipcRenderer.invoke('rvctrain:list'),

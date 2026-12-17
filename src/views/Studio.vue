@@ -7,6 +7,8 @@ import Settings from './Settings.vue';
 import GuideOverlay from '../components/GuideOverlay.vue';
 
 import Cover from './Cover.vue';
+import Sing from './Sing.vue';
+import Stage from './Stage.vue';
 
 
 const props = defineProps({ phase: { type: String, default: 'starting' } });
@@ -98,6 +100,8 @@ const ICON = {
   book: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3 3.2h4.2c.6 0 1 .4 1 1v8.6c0-.6-.5-1-1-1H3zM13 3.2H8.8c-.6 0-1 .4-1 1v8.6c0-.6.5-1 1-1H13z" stroke-linejoin="round"/></svg>',
   profile: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M2 8h1.6l1.2-3.4L6.6 12l1.6-8 1.4 6.6L11 6.4l1 1.6H14" stroke-linecap="round" stroke-linejoin="round"/></svg>',
   cover: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="6" y="2.4" width="4" height="7" rx="2"/><path d="M3.6 7.6a4.4 4.4 0 0 0 8.8 0M8 12v2" stroke-linecap="round"/></svg>',
+  sing: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M6.2 12.2V4.4l6-1.2v7.6" stroke-linejoin="round"/><circle cx="4.6" cy="12.4" r="1.6"/><circle cx="10.6" cy="10.8" r="1.6"/></svg>',
+  stage: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.2l1.9 3.9 4.3.6-3.1 3 .7 4.3L8 12l-3.8 2 .7-4.3-3.1-3 4.3-.6z" stroke-linejoin="round"/></svg>',
   train: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M8 2.4l1.6 3.4 3.6.5-2.6 2.6.6 3.7L8 10.9l-3.2 1.7.6-3.7L2.8 6.3l3.6-.5z" stroke-linejoin="round"/></svg>',
   settings: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.2v1.6M8 12.2v1.6M2.2 8h1.6M12.2 8h1.6M3.9 3.9l1.1 1.1M11 11l1.1 1.1M12.1 3.9L11 5M5 11l-1.1 1.1" stroke-linecap="round"/></svg>'
 };
@@ -106,6 +110,8 @@ function fmtSec(s) { const m = Math.floor((s || 0) / 60); const x = (s || 0) % 6
 
 const MODES = [
   { id: 'cover', label: '翻唱', icon: ICON.cover, needsRvc: true },
+  { id: 'sing', label: 'K歌', icon: ICON.sing, needsRvc: true },
+  { id: 'stage', label: '舞台', icon: ICON.stage, needsRvc: true },
   { id: 'train', label: '训练', icon: ICON.train },
   { id: 'settings', label: '设置', icon: ICON.settings }
 ];
@@ -120,6 +126,8 @@ const PAGE = {
   book: ['音频书', '长文分章，逐句合成并导出带字幕的音轨'],
   profile: ['测声', '测出你的音域，看哪些歌适合你'],
   cover: ['翻唱', '把人声换成你的音色，再和伴奏合起来'],
+  sing: ['K歌', '选一首歌，看歌词跟着听，切换原唱 / 伴奏 / AI 人声，导出混音'],
+  stage: ['舞台', '自己唱 / AI 演唱 / AI 跟唱，歌词高亮、循环与慢速'],
   train: ['训练', '用你的录音训练一个新音色'],
   settings: ['设置', '音色、权重、主题与使用指南']
 };
@@ -138,7 +146,7 @@ async function openOutput() {
   if (r && r.ok === false) error.value = '打开输出目录失败：' + (r.error || '未知错误');
 }
 
-const mode = ref(['cover', 'train', 'settings'].includes(hashMode) ? hashMode : 'cover');
+const mode = ref(['cover', 'sing', 'stage', 'train', 'settings'].includes(hashMode) ? hashMode : 'cover');
 const queue = ref([]);
 const batchRunning = ref(false);
 const batchDir = ref('');
@@ -396,6 +404,7 @@ onMounted(async () => {
     coverPitch.value = typeof d.pitch === 'number' ? d.pitch : null;
     mode.value = 'cover';
   });
+  window.addEventListener('vs-open-settings', () => { mode.value = 'settings'; });
   window.addEventListener('keydown', (e) => {
     if (e.key === 'F1') { e.preventDefault(); showGuide.value = !showGuide.value; }
   });
@@ -685,6 +694,8 @@ function replay(item) {
       >
         <svg class="nav-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
           <template v-if="m.id === 'cover'"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3z" /><path d="M5 11a7 7 0 0 0 14 0" /><path d="M12 18v3" /></template>
+          <template v-else-if="m.id === 'sing'"><path d="M9.5 18V7.5l9-1.8V15.5" stroke-linejoin="round" /><circle cx="7.6" cy="18.2" r="2.2" /><circle cx="16.6" cy="16.2" r="2.2" /></template>
+          <template v-else-if="m.id === 'stage'"><path d="M12 3.5l2.6 5.3 5.9.9-4.2 4.1 1 5.8L12 17l-5.3 2.6 1-5.8-4.2-4.1 5.9-.9z" stroke-linejoin="round" /></template>
           <template v-else-if="m.id === 'train'"><path d="M4 19V9" /><path d="M9 19V5" /><path d="M14 19v-7" /><path d="M19 19v-4" /></template>
           <template v-else><circle cx="12" cy="12" r="3" /><path d="M20 12a8 8 0 1 1-2.3-5.6" /></template>
         </svg>
@@ -718,6 +729,8 @@ function replay(item) {
       <div class="page-body" ref="bodyEl">
         <Train v-if="mode === 'train'" @refresh="reloadVoices" />
         <Cover v-else-if="mode === 'cover'" :ready="ready" :pitch-hint="coverPitch" />
+        <Sing v-else-if="mode === 'sing'" :ready="ready" />
+        <Stage v-else-if="mode === 'stage'" :ready="ready" />
         <Settings v-else-if="mode === 'settings'" :voices-count="voices.length" @guide="showGuide = true" />
 
       </div>
@@ -729,7 +742,7 @@ function replay(item) {
       <span class="cell" v-if="uiState.running">{{ uiState.label }} · 已用 {{ fmtSec(uiState.elapsed) }}</span>
       <span class="cell mono">v{{ appVersion }}</span>
       <span class="cell grow"></span>
-      <span class="cell muted">翻唱 · RVC</span>
+      <span class="cell muted">{{ (PAGE[mode] || ['翻唱', ''])[0] }} · 本地</span>
     </div>
 
     <GuideOverlay :open="showGuide" @close="showGuide = false" />

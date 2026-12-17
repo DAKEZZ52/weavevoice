@@ -1,11 +1,19 @@
 'use strict';
 
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, protocol, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
 const { spawn } = require('child_process');
 const fsp = require('fs/promises');
+
+// 本地媒体协议：渲染进程用 wvmedia:// 播放 K歌 缓存里的音频（file:// 在 http 源下会被拦）
+// 必须在 app ready 之前注册特权
+try {
+  protocol.registerSchemesAsPrivileged([
+    { scheme: 'wvmedia', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, bypassCSP: true } }
+  ]);
+} catch (_) {}
 
 // 有界并发：避免几百个 wav 同时打开把句柄占满
 async function mapLimit(items, limit, fn) {
@@ -2326,6 +2334,7 @@ ipcMain.handle('patch:restart', () => { applyPendingPatchSync(); app.relaunch();
 let pendingPatch = null; // { info, zip }
 
 async function autoPatchCheck() {
+  if (!app.isPackaged) return; // 开发环境（electron .）不自动打补丁，避免覆盖源码/污染 electron 目录
   const base = patchBase();
   if (!base) return;
   const cfg = readConfig();
@@ -2487,7 +2496,43 @@ function httpsDownload(url, dest, onProgress) {
   });
 }
 
-try { require('./rvctrain')({ ipcMain, send, rvcRoot, payloadRoot, pythonRuntime, fs, path, log, app, coverLog, coverOutputDir, notifyDone }); } catch (err) { softFail(err) }
+let rvcTrainMod = null;
+try {
+  rvcTrainMod = require('./rvctrain')({
+    ipcMain, send, rvcRoot, payloadRoot, pythonRuntime, fs, path, log, app, coverLog, coverOutputDir, notifyDone,
+    isGpuBusy: () => !!(rvcProc || trainProc || (singMod && singMod.isBusy && singMod.isBusy()))
+  });
+} catch (err) { softFail(err) }
+
+// ---------- K歌（导入 / 分离 / RVC 转换 / 混音导出 / 缓存） ----------
+let singMod = null;
+try {
+  singMod = require('./sing')({
+    ipcMain, send, rvcRoot, payloadRoot, pythonRuntime, pyScript, asciiIndexPath, fs, path, log, app, dialog, shell,
+    coverLog, coverOutputDir, notifyDone, readConfig, writeConfig,
+    mainWindow: () => mainWindow,
+    // 6GB 显存：UVR / RVC / GPT-SoVITS 串行，有别的任务在跑就拒绝
+    isGpuBusy: () => !!(rvcProc || trainProc || (rvcTrainMod && rvcTrainMod.isBusy && rvcTrainMod.isBusy())),
+    // K歌转换前暂停 TTS 服务释放显存，结束后恢复
+    pauseTts: async () => {
+      if (apiProc && apiProc.exitCode === null) {
+        try { killApi(); } catch (err) { softFail(err) }
+        await new Promise((res) => setTimeout(res, 2500));
+      }
+    },
+    resumeTts: async () => { try { await boot(); } catch (err) { softFail(err) } }
+  });
+} catch (err) { softFail(err); }
+
+// ---------- 舞台跟唱：目标 F0 / 录音 / 评分 / 历史 / 导出 ----------
+try {
+  require('./singmic')({ ipcMain, app, fs, path, spawn, payloadRoot, pythonRuntime, pyScript, coverOutputDir, log, sing: singMod });
+} catch (err) { softFail(err); }
+
+// ---------- 音频输入输出设置（音频后端/设备/ASIO 探测） ----------
+try {
+  require('./audio')({ ipcMain, app, fs, path, spawn, payloadRoot, pythonRuntime, pyScript, send, log });
+} catch (err) { softFail(err); }
 
 ipcMain.handle('rvc:import', async (_e, opts) => {
   const root = rvcRoot();
@@ -2778,6 +2823,7 @@ ipcMain.handle('rvc:cancel', () => {
 // ---------- 测声：音域与音色分析 ----------
 ipcMain.handle('rvc:convert', async (_e, opts) => {
   if (rvcProc) return { ok: false, error: '正在处理中，请先停止' };
+  if (singMod && singMod.isBusy()) return { ok: false, error: 'K歌任务正在运行，请等它结束再翻唱' };
   const root = rvcRoot();
   if (!root) return { ok: false, error: '没有找到 RVC 安装' };
   const input = String(opts.input || '');
@@ -2956,6 +3002,85 @@ log('翻唱：混音平衡 vocal=' + vocalGain + ' inst=' + instGain);
   }
 });
 
+// ---------- 悬浮歌词窗口（置顶无边框透明小窗） ----------
+let floatWin = null;
+let floatLocked = false;
+let floatBoundsTimer = null;
+
+function floatStatus() { return { open: !!(floatWin && !floatWin.isDestroyed()), locked: floatLocked }; }
+function sendFloatStatus() {
+  const st = floatStatus();
+  try { send('float:status', st); } catch (_) {}
+  try { if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float:status', st); } catch (_) {}
+}
+
+function createFloatWindow() {
+  if (floatWin && !floatWin.isDestroyed()) { try { floatWin.show(); } catch (_) {} return floatWin; }
+  const cfg = readConfig();
+  const b = cfg.floatBounds || {};
+  let x = typeof b.x === 'number' ? b.x : undefined;
+  let y = typeof b.y === 'number' ? b.y : undefined;
+  if (x === undefined || y === undefined) {
+    try {
+      const wa = screen.getPrimaryDisplay().workArea;
+      x = Math.round(wa.x + (wa.width - 460) / 2);
+      y = Math.round(wa.y + wa.height - 160);
+    } catch (_) {}
+  }
+  floatWin = new BrowserWindow({
+    width: b.width || 460, height: b.height || 118, x, y,
+    frame: false, transparent: true, hasShadow: false, resizable: false, movable: true,
+    minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
+    show: false, backgroundColor: '#00000000',
+    webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, sandbox: true }
+  });
+  try { floatWin.setAlwaysOnTop(true, 'screen-saver'); } catch (_) {}
+  floatWin.loadFile(path.join(__dirname, 'float.html'));
+  floatWin.once('ready-to-show', () => { try { if (floatWin && !floatWin.isDestroyed()) floatWin.show(); } catch (_) {} });
+  floatWin.on('moved', () => {
+    if (floatBoundsTimer) clearTimeout(floatBoundsTimer);
+    floatBoundsTimer = setTimeout(() => {
+      try { if (floatWin && !floatWin.isDestroyed()) writeConfig({ floatBounds: floatWin.getBounds() }); } catch (_) {}
+    }, 400);
+  });
+  floatWin.on('closed', () => { floatWin = null; floatLocked = false; sendFloatStatus(); });
+  return floatWin;
+}
+
+ipcMain.handle('float:open', () => {
+  createFloatWindow();
+  floatLocked = false;
+  try { floatWin.setIgnoreMouseEvents(false); } catch (_) {}
+  sendFloatStatus();
+  return Object.assign({ ok: true }, floatStatus());
+});
+ipcMain.handle('float:close', () => {
+  try { if (floatWin && !floatWin.isDestroyed()) floatWin.destroy(); } catch (_) {}
+  floatWin = null; floatLocked = false; sendFloatStatus();
+  return { ok: true, open: false, locked: false };
+});
+ipcMain.handle('float:toggle', () => {
+  if (floatWin && !floatWin.isDestroyed()) {
+    try { floatWin.destroy(); } catch (_) {}
+    floatWin = null; floatLocked = false; sendFloatStatus();
+    return Object.assign({ ok: true }, floatStatus());
+  }
+  createFloatWindow();
+  sendFloatStatus();
+  return Object.assign({ ok: true }, floatStatus());
+});
+ipcMain.handle('float:state', () => floatStatus());
+ipcMain.handle('float:setLock', (_e, payload) => {
+  floatLocked = !!(payload && payload.locked);
+  try { if (floatWin && !floatWin.isDestroyed()) floatWin.setIgnoreMouseEvents(floatLocked, { forward: true }); } catch (_) {}
+  sendFloatStatus();
+  return Object.assign({ ok: true }, floatStatus());
+});
+ipcMain.handle('float:update', (_e, payload) => {
+  try { if (floatWin && !floatWin.isDestroyed()) floatWin.webContents.send('float:state', payload || {}); } catch (_) {}
+  return true;
+});
+
 function createWindow() {
   const savedBounds = (() => { try { const c = readConfig(); return c.winBounds || null; } catch (_) { return null; } })();
   mainWindow = new BrowserWindow({
@@ -2982,10 +3107,30 @@ mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), { hash: sh
   } else mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
 
   mainWindow.once('ready-to-show', () => mainWindow.show());
+  // 权限：只放行本应用窗口的麦克风（media-audio），其它一律拒绝
+  try {
+    const wc = mainWindow.webContents;
+    const ses = wc.session;
+    ses.setPermissionRequestHandler((contents, permission, callback, details) => {
+      if (permission === 'media' && contents && contents.id === wc.id) {
+        const types = (details && details.mediaTypes) || [];
+        if (!types.length || (types.includes('audio') && !types.includes('video'))) { callback(true); return; }
+      }
+      callback(false);
+    });
+    ses.setPermissionCheckHandler((contents, permission) => {
+      if (permission === 'media' && contents && contents.id === wc.id) return true;
+      return false;
+    });
+  } catch (err) { softFail(err); }
   mainWindow.webContents.on('console-message', (_e, level, msg) => {
     if (process.env.GSO_SELFTEST === '1') console.log('[renderer]', msg);
   });
-  mainWindow.on('closed', () => { mainWindow = null; });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+    try { if (floatWin && !floatWin.isDestroyed()) floatWin.destroy(); } catch (_) {}
+    floatWin = null;
+  });
 }
 
 const gotLock = app.requestSingleInstanceLock();
@@ -3001,6 +3146,8 @@ if (!gotLock) {
   app.whenReady().then(() => {
     initLogFile();
     logLine('app start ' + app.getVersion() + ' / ' + process.platform + ' / electron ' + process.versions.electron);
+    // K歌本地媒体协议（wvmedia://）
+    try { if (singMod) protocol.handle('wvmedia', (req) => singMod.handleMedia(req)); } catch (err) { softFail(err); }
     migrateUserData();
     createWindow();
     boot();
