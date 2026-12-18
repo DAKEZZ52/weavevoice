@@ -1,0 +1,32 @@
+﻿{
+    "models":  [
+                   {
+                       "id":  "mdx-net",
+                       "name":  "人声分离模型 MDX-Net (KARA_2)",
+                       "file":  "mdx-net/UVR_MDXNET_KARA_2.onnx",
+                       "kind":  "separator",
+                       "size":  52786726,
+                       "sha256":  "bf32e15105a09c0f7dddd2b67346146334d6f3ecb399ed7638eba2ab07cbf5f4",
+                       "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/UVR_MDXNET_KARA_2.onnx"
+                   },
+                   {
+                       "id":  "contentvec-768",
+                       "name":  "ContentVec/HuBERT ONNX (v2, 768)",
+                       "file":  "contentvec-768.onnx",
+                       "kind":  "feature",
+                       "size":  377690776,
+                       "sha256":  "4d9bd2ecff3f9974d0de52b9faec1ecdb4aab14242dc5a1e19acae0b994096bb",
+                       "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/contentvec-768.onnx"
+                   },
+                   {
+                       "id":  "contentvec-768-int8",
+                       "name":  "ContentVec 量化版 int8（省空间模式，实验性）",
+                       "file":  "contentvec-768.int8.onnx",
+                       "kind":  "feature",
+                       "size":  121882455,
+                       "sha256":  "3f86ae109a25ba55f01df9d529ce082735d9d0f3db26ea1ee0008c0dd79f9286",
+                       "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/contentvec-768.int8.onnx"
+                   }
+               ]
+}
+

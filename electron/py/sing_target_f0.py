@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""提取目标音高曲线（librosa.pyin，16k 单声道，hop≈10ms）
+"""提取目标音高曲线（pyworld harvest/dio，16k 单声道，hop≈10ms；不依赖 librosa）
 用法: python sing_target_f0.py --input vocal.wav --output target_f0.json [--hop 0.01] [--fmin 65] [--fmax 1000]
 输出一行 JSON（stdout）: {"ok":true,"output":...,"frames":N,"duration":..,"voicedRatio":..,"sec":..}
 曲线文件内容: {"hop":0.01,"fmin":65,"fmax":1000,"duration":..,"f0":[Hz或0(无声)], ...}
@@ -25,19 +25,20 @@ def main():
     ap.add_argument('--hop', type=float, default=0.01)
     ap.add_argument('--fmin', type=float, default=65.0)
     ap.add_argument('--fmax', type=float, default=1000.0)
+    ap.add_argument('--method', choices=['harvest', 'dio'], default='harvest')
     args = ap.parse_args()
 
     t0 = time.time()
     try:
-        import librosa
         import numpy as np
+        from audio_util import load_audio, f0_pyworld
     except Exception as e:  # noqa: BLE001
         emit({'ok': False, 'error': '缺少依赖：' + repr(e)[:160]})
         return
 
     sr = 16000
     try:
-        y, _ = librosa.load(args.input, sr=sr, mono=True)
+        y = load_audio(args.input, sr, mono=True)
     except Exception as e:  # noqa: BLE001
         emit({'ok': False, 'error': '读取音频失败：' + repr(e)[:200]})
         return
@@ -48,16 +49,13 @@ def main():
         return
     hop_len = max(1, int(round(sr * args.hop)))
     try:
-        f0, voiced_flag, _ = librosa.pyin(
-            y, fmin=args.fmin, fmax=args.fmax, sr=sr,
-            frame_length=2048, hop_length=hop_len
-        )
+        f0 = f0_pyworld(y, sr, args.fmin, args.fmax, method=args.method, frame_period_ms=1000.0 * hop_len / sr)
     except Exception as e:  # noqa: BLE001
-        emit({'ok': False, 'error': 'pyin 失败：' + repr(e)[:200]})
+        emit({'ok': False, 'error': 'pyworld 失败：' + repr(e)[:200]})
         return
 
-    voiced = float(np.mean(~np.isnan(f0))) if len(f0) else 0.0
-    f0 = np.nan_to_num(f0, nan=0.0)
+    voiced = float(np.mean(f0 > 0)) if len(f0) else 0.0
+    f0 = np.asarray(f0, dtype=np.float64)
     out = {
         'ok': True,
         'hop': hop_len / sr,

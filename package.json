@@ -1,6 +1,6 @@
 {
   "name": "weavevoice",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "织声 WeaveVoice —— 本地 AI 语音合成与音色微调桌面端",
   "author": {
     "name": "Koason",
@@ -81,6 +81,16 @@
     "asar": false,
     "asarUnpack": [
       "electron/py/**"
+    ],
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
+    "extraFiles": [
+      {
+        "from": "build/payload",
+        "to": "payload"
+      }
     ]
   }
 }

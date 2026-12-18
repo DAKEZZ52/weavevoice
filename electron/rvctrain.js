@@ -5,6 +5,11 @@ const { spawn } = require('child_process');
 module.exports = function setupRvcTrain(ctx) {
   const { ipcMain, send, rvcRoot, payloadRoot, fs, path, log, app, coverOutputDir } = ctx;
   ctx.coverOutputDir = coverOutputDir;
+  // 训练根目录：优先训练包里的 RVC；否则退回配置的 RVC 环境（开发/兼容路径）
+  function trainRoot() {
+    try { const r = ctx.trainingRvcRoot && ctx.trainingRvcRoot(); if (r) return r; } catch (_) {}
+    return rvcRoot();
+  }
   let proc = null;
   let canceled = false;
 
@@ -98,7 +103,7 @@ module.exports = function setupRvcTrain(ctx) {
 
   // 快速试唱：用刚训好的模型转一小段素材，直接听效果
   ipcMain.handle('rvctrain:preview', async (_e, opts) => {
-    const root = rvcRoot();
+    const root = trainRoot();
     if (!root) return { ok: false, error: '还没装 RVC 环境' };
     const name = String((opts && opts.name) || '').toLowerCase().replace(/[^a-z0-9_\-]/g, '');
     if (!name) return { ok: false, error: '音色名无效' };
@@ -123,7 +128,9 @@ module.exports = function setupRvcTrain(ctx) {
     return { ok: true, path: out };
   });
   ipcMain.handle('rvctrain:support', () => {
-    const root = rvcRoot();
+    const packOk = !ctx.packInstalled || ctx.packInstalled();
+    const root = trainRoot();
+    if (!packOk) return { ok: false, needPack: true, error: '训练包未安装：请先在训练页安装训练包（或导入已有模型唱歌）', has40k: false, has48k: false };
     if (!root) return { ok: false, error: '还没装 RVC 环境', has40k: false, has48k: false };
     const ok = fs.existsSync(path.join(root, 'train', 'preprocess.py'));
     const pre = path.join(root, 'assets', 'pretrained_v2');
@@ -140,7 +147,7 @@ module.exports = function setupRvcTrain(ctx) {
   });
 
   ipcMain.handle('rvctrain:list', () => {
-    const root = rvcRoot();
+    const root = trainRoot();
     if (!root) return { ok: false, exps: [] };
     const dir = path.join(root, 'logs');
     const wdir = path.join(root, 'assets', 'weights');
@@ -250,7 +257,8 @@ module.exports = function setupRvcTrain(ctx) {
   ipcMain.handle('rvctrain:start', async (_e, opts) => {
     if (proc) return { ok: false, error: '已有任务在跑' };
     if (ctx.isGpuBusy && ctx.isGpuBusy()) return { ok: false, error: '有其它任务在运行（翻唱/K歌），请等它结束再训练' };
-    const root = rvcRoot();
+    if (ctx.packInstalled && !ctx.packInstalled()) return { ok: false, needPack: true, error: '训练包未安装：请先在训练页安装训练包（或导入已有模型唱歌）' };
+    const root = trainRoot();
     if (!root) return { ok: false, error: '还没装 RVC 环境' };
     if (!fs.existsSync(path.join(root, 'train', 'preprocess.py'))) return { ok: false, error: '当前 RVC 包不含训练组件' };
 
@@ -457,8 +465,17 @@ module.exports = function setupRvcTrain(ctx) {
       say('done', { percent: 100 });
       line((fromWeight ? '权重加训完成：' : (resume ? '加训完成：' : '训练完成：')) + (fs.existsSync(pth) ? pth : '(未找到 .pth)') + (idx ? (' ｜ 索引 ' + idx) : ''));
       if (bestGen !== null) line('训练指标：最低 loss_gen ' + bestGen.toFixed(3) + (bestDisc !== null ? (' / loss_disc ' + bestDisc.toFixed(3)) : '') + '（第 ' + bestEpoch + ' 轮）');
+      const idxPath = idx ? path.join(idxDir, idx) : '';
+      let voiceId = '';
+      try {
+        if (ctx.voices && ctx.voices.register && fs.existsSync(pth)) {
+          const reg = ctx.voices.register({ model: pth, index: idxPath, name, id: name, sample_rate: sr, sr: sr === 40000 ? '40k' : '48k', version: 'v2', dim: 768, source: 'training', vectors: 0 });
+          if (reg && reg.ok && reg.voice) voiceId = reg.voice.id;
+          if (voiceId) line('已登记到音色目录：voices\\' + voiceId + (idxPath ? '（含检索索引）' : ''));
+        }
+      } catch (_) {}
       try { ctx.notifyDone && ctx.notifyDone(resume ? '加训完成' : '训练完成', name + (resume ? ' 加训结束' : ' 训练结束') + '，可以去翻唱页试听'); } catch (_) {}
-      return { ok: true, model: pth, index: idx ? path.join(idxDir, idx) : '', exp: name, resume, fromWeight, baseEpoch, totalEpochs, addedEpochs: addEpochs, addedDir: inputDir || '', backup: backupWeight, epochs: totalEpochs, addedEpochsDone: addEpochs, batchSize: usedBatch, bestLoss: bestGen === null ? null : { gen: +bestGen.toFixed(3), disc: bestDisc === null ? null : +bestDisc.toFixed(3), epoch: bestEpoch } };
+      return { ok: true, model: pth, index: idxPath, voiceId, exp: name, resume, fromWeight, baseEpoch, totalEpochs, addedEpochs: addEpochs, addedDir: inputDir || '', backup: backupWeight, epochs: totalEpochs, addedEpochsDone: addEpochs, batchSize: usedBatch, bestLoss: bestGen === null ? null : { gen: +bestGen.toFixed(3), disc: bestDisc === null ? null : +bestDisc.toFixed(3), epoch: bestEpoch } };
     } catch (err) {
       line('异常：' + String(err.message || err));
       return { ok: false, error: String(err.message || err) };

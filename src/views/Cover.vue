@@ -30,6 +30,7 @@ const model = ref('');
 const index = ref('');
 const indexRate = ref(0.75);
 const protect = ref(0.4);
+const indexK = ref(8);
 const balance = ref(60);
 const autoMix = ref(true);
 const cleanTemp = ref(false);
@@ -226,6 +227,7 @@ onMounted(async () => {
         if (last.index && (info.value.indices || []).some((i) => i.path === last.index)) index.value = last.index;
         if (typeof last.indexRate === 'number') indexRate.value = last.indexRate;
         if (typeof last.protect === 'number') protect.value = last.protect;
+  if (typeof last.indexK === 'number') indexK.value = Math.max(1, Math.min(20, last.indexK));
         if (typeof last.balance === 'number') balance.value = last.balance;
         if (typeof last.autoMix === 'boolean') autoMix.value = last.autoMix;
         if (typeof last.separate === 'boolean') separate.value = last.separate;
@@ -356,13 +358,14 @@ async function pickAudio() {
 }
 
 const PRESETS = [
-  { key: 'like', label: '更像本人', indexRate: 0.85, protect: 0.45, balance: 65 },
-  { key: 'clean', label: '更干净', indexRate: 0.3, protect: 0.5, balance: 55 },
-  { key: 'mid', label: '均衡', indexRate: 0.75, protect: 0.4, balance: 60 }
+  { key: 'like', label: '更像本人', indexRate: 0.85, protect: 0.45, indexK: 12, balance: 65 },
+  { key: 'clean', label: '更干净', indexRate: 0.3, protect: 0.5, indexK: 4, balance: 55 },
+  { key: 'mid', label: '均衡', indexRate: 0.75, protect: 0.4, indexK: 8, balance: 60 }
 ];
 function applyPreset(p) {
   indexRate.value = p.indexRate;
   protect.value = p.protect;
+  if (typeof p.indexK === 'number') indexK.value = p.indexK;
   balance.value = p.balance;
 }
 
@@ -414,6 +417,7 @@ function probeDuration(path) {
 function resetParams() {
   indexRate.value = 0.75;
   protect.value = 0.4;
+  indexK.value = 8;
   balance.value = 60;
   pitch.value = 0;
   autoMix.value = true;
@@ -478,6 +482,7 @@ async function convert() {
       model: model.value,
       index: index.value,
       indexRate: Number(indexRate.value),
+    indexK: Number(indexK.value),
   protect: Number(protect.value),
   balance: Number(balance.value),
   autoMix: !!autoMix.value,
@@ -773,6 +778,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           </optgroup>
         </select>
         <div class="muted small" style="margin-top:2px">{{ cacheLabel('models', '本地模型列表') }}</div>
+        <div class="muted small" v-if="info.hint" style="color:var(--warn)">{{ info.hint }}</div>
         <label class="insp-label" style="margin-top: 8px">检索索引</label>
         <select v-model="index" class="sel">
           <option value="">不使用索引（更快，但没那么像）</option>
@@ -789,6 +795,8 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
 
         <div class="row"><span>保护（气声/齿音）</span><input class="num" type="number" step="0.05" min="0" max="0.7" v-model.number="protect" /></div>
         <Slider v-model="protect" :min="0" :max="0.7" :step="0.05" />
+        <div class="row"><span>检索数量 k</span><input class="num" type="number" step="1" min="1" max="20" v-model.number="indexK" /></div>
+        <Slider v-model="indexK" :min="1" :max="20" :step="1" />
 
         <div class="row"><span>人声 / 伴奏</span><input class="num" type="number" step="5" min="0" max="100" v-model.number="balance" /></div>
         <Slider v-model="balance" :min="0" :max="100" :step="5" />

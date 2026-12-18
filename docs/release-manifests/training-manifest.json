@@ -1,0 +1,42 @@
+﻿{
+    "version":  "0.1.0",
+    "archive":  "training-pack-0.1.0.7z",
+    "size":  3194549820,
+    "sha256":  "f8c4c9d17160d2d1974abd4bed5685806fa459c6adbb3be865841b2cbb1737c4",
+    "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/training-pack-0.1.0.7z.001",
+    "files":  [
+                  "train/train.py",
+                  "train/preprocess.py",
+                  "infer/cli.py",
+                  ".weavevoice-rvc.json",
+                  ".pylibs/torch/__init__.py",
+                  "assets/hubert_base/config.json",
+                  "assets/pretrained_v2/f0G48k.pth",
+                  "assets/rmvpe/rmvpe.pt",
+                  "assets/weights/.keep",
+                  "assets/indices/.keep",
+                  "logs/.keep"
+              ],
+    "volumes":  [
+                    {
+                        "filename":  "training-pack-0.1.0.7z.001",
+                        "size":  1100000000,
+                        "sha256":  "feab0515b4666ae3609397848975337f9120bad96c4349e42822620bd8e7a1f8",
+                        "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/training-pack-0.1.0.7z.001"
+                    },
+                    {
+                        "filename":  "training-pack-0.1.0.7z.002",
+                        "size":  1100000000,
+                        "sha256":  "d3f02d4d058a6a49ce6b723575facd2b7221ba41fbab24e4c455c5e599cb2a1e",
+                        "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/training-pack-0.1.0.7z.002"
+                    },
+                    {
+                        "filename":  "training-pack-0.1.0.7z.003",
+                        "size":  994549820,
+                        "sha256":  "9a49fc144124795296bbf6bf619d972df9cfb211f8be889f186d3971ff4e8601",
+                        "url":  "https://github.com/DAKEZZ52/weavevoice/releases/download/v1.0.9/training-pack-0.1.0.7z.003"
+                    }
+                ],
+    "volumed":  true,
+    "note":  "训练包按 3 卷分发（.001/.002/.003，每卷 \u003c1.8GiB）；pack.js 逐卷下载+校验后从 .001 解压"
+}

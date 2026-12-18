@@ -26,12 +26,12 @@ def emit(o):
 
 def analyze(path, seconds):
     import numpy as np
-    import librosa
-    y, sr = librosa.load(path, sr=22050, mono=True, duration=seconds)
+    from audio_util import load_audio, f0_pyworld
+    y = load_audio(path, 22050, mono=True, max_seconds=seconds)
     if y.size == 0:
         raise RuntimeError('empty audio')
-    f0, voiced_flag, _ = librosa.pyin(y, fmin=65.0, fmax=1000.0, sr=sr, frame_length=2048)
-    f0v = f0[np.isfinite(f0)]
+    f0 = f0_pyworld(y, 22050, 65.0, 1000.0, method='dio', frame_period_ms=10.0)
+    f0v = f0[f0 > 0]
     if f0v.size < 20:
         raise RuntimeError('too few voiced frames')
     return float(np.median(f0v)), float(np.percentile(f0v, 10)), float(np.percentile(f0v, 90))
@@ -45,9 +45,9 @@ def main():
     args = ap.parse_args()
     try:
         import numpy  # noqa: F401
-        import librosa  # noqa: F401
+        import pyworld  # noqa: F401
     except Exception as e:  # noqa: BLE001
-        emit({'ok': False, 'error': 'librosa import failed: %s' % e})
+        emit({'ok': False, 'error': 'pyworld import failed: %s' % e})
         return
     try:
         med, p10, p90 = analyze(args.input, args.seconds)

@@ -74,6 +74,11 @@ const watchdogCount = ref(0);
 // 智能变调推荐（歌曲人声 vs 音色声域）
 const pitchAdvice = ref(null);
 const pitchShift = ref(0);
+// 索引检索高级参数（翻唱/跟唱共用）
+const idxRate = ref(0.75);
+const idxK = ref(8);
+const idxProtect = ref(0.4);
+const idxAdvOpen = ref(false);
 async function loadPitchAdvice() {
   if (!song.value) return;
   try {
@@ -1111,7 +1116,7 @@ async function prepareSong() {
   prepStage.value = 'separating';
   prepMsg.value = '';
   try {
-    const r = await window.api.singPrepare({ id: song.value.id, model, index: idx ? idx.path : '', indexRate: 0.75, protect: 0.4, pitch: Number(pitchShift.value) || 0 });
+    const r = await window.api.singPrepare({ id: song.value.id, model, index: idx ? idx.path : '', indexRate: Number(idxRate.value), protect: Number(idxProtect.value), indexK: Number(idxK.value), pitch: Number(pitchShift.value) || 0 });
     if (!r || !r.ok) { error.value = (r && r.error) || '准备失败'; return; }
     targetF0.value = null;
     await reloadSong();
@@ -1280,6 +1285,7 @@ onUnmounted(() => {
       <button class="tab" :class="{ on: tab === 'disc' }" @click="tab = 'disc'">唱片</button>
       <span class="krc-tag" v-if="krcMode">逐字歌词</span>
       <div class="tabs-gap"></div>
+      <button class="btn mini" :class="{ on: idxAdvOpen }" @click="idxAdvOpen = !idxAdvOpen">索引参数</button>
       <button class="btn mini" :class="{ on: histOpen }" @click="toggleHist">历史{{ history.length ? ' ' + history.length : '' }}</button>
       <button class="btn mini" :class="{ on: floatOpen }" @click="toggleFloat">{{ floatOpen ? '关闭悬浮歌词' : '悬浮歌词' }}</button>
       <button class="btn mini" v-if="floatOpen" @click="toggleFloatLock">{{ floatLocked ? '解锁悬浮' : '锁定悬浮' }}</button>
@@ -1440,7 +1446,13 @@ onUnmounted(() => {
 
       <div class="hint-row muted small">{{ modeHint }}</div>
 
-      <div class="mix-panel" v-if="mixOpen">
+      <div class="idx-panel mix-panel" v-if="idxAdvOpen">
+          <div class="mix-item"><span>检索率 {{ Number(idxRate).toFixed(2) }}</span><Slider v-model="idxRate" :min="0" :max="1" :step="0.05" /></div>
+          <div class="mix-item"><span>检索数量 k {{ idxK }}</span><Slider v-model="idxK" :min="1" :max="20" :step="1" /></div>
+          <div class="mix-item"><span>辅音保护 {{ Number(idxProtect).toFixed(2) }}</span><Slider v-model="idxProtect" :min="0" :max="0.5" :step="0.05" /></div>
+          <div class="muted small">索引检索参数：检索率为 0 时不生效；没有索引或维度不匹配时自动跳过。</div>
+        </div>
+        <div class="mix-panel" v-if="mixOpen">
         <label class="mix-item"><span>伴奏</span><Slider v-model="mixBus.inst" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.inst * 100) }}%</b></label>
         <label class="mix-item"><span>AI 人声</span><Slider v-model="mixBus.ai" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.ai * 100) }}%</b></label>
         <label class="mix-item"><span>自己</span><Slider v-model="mixBus.self" :min="0" :max="1" :step="0.05" /><b class="mono">{{ Math.round(mixBus.self * 100) }}%</b></label>

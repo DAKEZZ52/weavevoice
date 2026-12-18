@@ -57,10 +57,22 @@ module.exports = function setupSingMic(ctx) {
     if (!src) return { ok: false, error: '还没有可分析的人声（先点「准备AI人声」）' };
     let mtime = 0;
     try { mtime = fs.statSync(src).mtimeMs; } catch (_) {}
-    const cache = path.join(dir, 'target_f0.json');
+    // 目标 F0 按「歌曲（源人声）内容 hash」缓存：target_f0_<sha1前16位>.json
+    let hash = '';
+    try {
+      const crypto = require('crypto');
+      const h = crypto.createHash('sha1');
+      const fd = fs.openSync(src, 'r');
+      const buf = Buffer.alloc(1 << 20);
+      let n = 0;
+      while ((n = fs.readSync(fd, buf, 0, buf.length, null)) > 0) h.update(buf.subarray(0, n));
+      fs.closeSync(fd);
+      hash = h.digest('hex').slice(0, 16);
+    } catch (_) {}
+    const cache = path.join(dir, 'target_f0_' + (hash || 'nohash') + '.json');
     let cached = null;
     try { cached = JSON.parse(fs.readFileSync(cache, 'utf8')); } catch (_) { cached = null; }
-    if (cached && cached.source === path.basename(src) && Number(cached.sourceMtimeMs) === mtime && Array.isArray(cached.f0) && cached.f0.length) {
+    if (cached && Array.isArray(cached.f0) && cached.f0.length && (!hash || cached.hash === hash)) {
       return {
         ok: true, cached: true, path: cache, source: path.basename(src),
         hop: cached.hop || 0.01, duration: cached.duration || meta.duration || 0,
@@ -74,6 +86,8 @@ module.exports = function setupSingMic(ctx) {
       const cur = JSON.parse(fs.readFileSync(cache, 'utf8'));
       cur.source = path.basename(src);
       cur.sourceMtimeMs = mtime;
+      cur.hash = hash;
+      cur.cacheKey = 'target_f0_' + (hash || 'nohash');
       fs.writeFileSync(cache, JSON.stringify(cur), 'utf8');
       return {
         ok: true, cached: false, path: cache, source: path.basename(src),
@@ -360,7 +374,12 @@ module.exports = function setupSingMic(ctx) {
         p.on('close', (code) => resolve({ code, err }));
       });
       if (r.code !== 0 || !fs.existsSync(out)) return { ok: false, error: '导出失败：' + String(r.err || '').slice(-200) };
-      if (!audioHeaderValid(out)) { try { fs.unlinkSync(out); } catch (_) {} return { ok: false, error: '输出音频文件头无效（渲染可能失败），已删除坏文件' }; }
+      if (!audioHeaderValid(out)) {
+        let sz = 0; try { sz = fs.statSync(out).size; } catch (_) {}
+        let head = ''; try { head = Buffer.from(fs.readFileSync(out).subarray(0, 12)).toString('latin1'); } catch (_) {}
+        try { fs.unlinkSync(out); } catch (_) {}
+        return { ok: false, error: '输出音频文件头无效（渲染可能失败），已删除坏文件；ffmpeg=' + String(r.err || '').slice(-160) + ' size=' + sz + ' head=' + head.replace(/[^\x20-\x7e]/g, '?') };
+      }
       return { ok: true, path: out, name: path.basename(out) };
     } catch (e) { return { ok: false, error: String(e && e.message || e) }; }
   });
@@ -369,10 +388,11 @@ module.exports = function setupSingMic(ctx) {
 // 音频文件头校验：RIFF/WAVE、fLaC、OggS、ID3/MP3 帧、ftyp(m4a/mp4)
 function audioHeaderValid(file) {
   try {
-    const fd = fs.openSync(file, 'r');
+    const fs2 = require('fs');
+    const fd = fs2.openSync(file, 'r');
     const buf = Buffer.alloc(12);
-    const n = fs.readSync(fd, buf, 0, 12, 0);
-    fs.closeSync(fd);
+    const n = fs2.readSync(fd, buf, 0, 12, 0);
+    fs2.closeSync(fd);
     if (n < 4) return false;
     const sig = buf.toString('latin1', 0, 4);
     if (sig === 'RIFF' && buf.toString('latin1', 8, 12) === 'WAVE') return true;

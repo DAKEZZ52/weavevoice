@@ -7,8 +7,8 @@
 import json
 import sys
 
-import librosa
 import numpy as np
+from audio_util import load_audio, f0_pyworld
 
 SR = 16000
 WIN = 20.0
@@ -16,7 +16,7 @@ WINDOWS = (0.15, 0.45, 0.75)
 
 
 def load_windows(path):
-    y, _ = librosa.load(path, sr=SR, mono=True)
+    y = load_audio(path, SR, mono=True)
     total = len(y) / SR
     if total <= WIN * len(WINDOWS):
         return y
@@ -28,7 +28,9 @@ def load_windows(path):
 
 
 def f0_curve(y):
-    return librosa.pyin(y, fmin=80, fmax=1100, sr=SR, frame_length=2048)[0]
+    import os
+    m = 'dio' if os.environ.get('RVC_SCORE_F0', 'harvest') == 'dio' else 'harvest'
+    return f0_pyworld(y, SR, 80.0, 1100.0, method=m, frame_period_ms=32.0)
 
 
 def main():
@@ -40,8 +42,10 @@ def main():
     n = min(len(fa), len(fb))
     fa, fb = fa[:n], fb[:n]
 
-    voiced = float(np.mean(~np.isnan(fa))) if n else 0.0
-    m = (~np.isnan(fa)) & (~np.isnan(fb))
+    fa = np.nan_to_num(fa, nan=0.0)
+    fb = np.nan_to_num(fb, nan=0.0)
+    voiced = float(np.mean(fa > 0)) if n else 0.0
+    m = (fa > 0) & (fb > 0)
     if m.sum() < 100:
         print(json.dumps({"ok": False, "error": "有效片段太少，无法评分"}))
         return

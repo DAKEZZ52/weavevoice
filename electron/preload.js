@@ -3,7 +3,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 const channels = ['phase', 'log', 'download-progress', 'install-progress', 'batch:item', 'batch:done',
-  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log', 'sing:progress', 'audio:asio-event', 'float:state', 'float:status', 'projects:task', 'projects:task-update', 'projects:updated'];
+  'updater', 'rvc:install', 'rvc:progress', 'patch:progress', 'patch:pending', 'cover:boost', 'rvctrain:progress', 'rvctrain:log', 'sing:progress', 'audio:asio-event', 'float:state', 'float:status', 'projects:task', 'projects:task-update', 'projects:updated', 'pack:status', 'models:progress'];
 
 contextBridge.exposeInMainWorld('api', {
   state: () => ipcRenderer.invoke('state'),
@@ -112,6 +112,27 @@ contextBridge.exposeInMainWorld('api', {
   diagLog: (payload) => ipcRenderer.invoke('diag:log', payload),
   diagExport: () => ipcRenderer.invoke('diag:export'),
   envCheck: () => ipcRenderer.invoke('env:check'),
+  // 训练包按需下载
+  packStatus: (payload) => ipcRenderer.invoke('pack:status', payload),
+  packCheck: () => ipcRenderer.invoke('pack:check'),
+  packInstall: (payload) => ipcRenderer.invoke('pack:install', payload),
+  packInstallLocal: (payload) => ipcRenderer.invoke('pack:installLocal', payload),
+  packCancel: () => ipcRenderer.invoke('pack:cancel'),
+  packUninstall: () => ipcRenderer.invoke('pack:uninstall'),
+  packSetSource: (payload) => ipcRenderer.invoke('pack:setSource', payload),
+  // 音色目录 / 检索索引 / ONNX 导出
+  voicesList: () => ipcRenderer.invoke('voices:list'),
+  voicesImport: (payload) => ipcRenderer.invoke('voices:import', payload),
+  voicesRegister: (payload) => ipcRenderer.invoke('voices:register', payload),
+  voicesDelete: (payload) => ipcRenderer.invoke('voices:delete', payload),
+  voicesExport: (payload) => ipcRenderer.invoke('voices:export', payload),
+  voicesExportOnnx: (payload) => ipcRenderer.invoke('voices:exportOnnx', payload),
+  // 共用基础模型（ContentVec / MDX 分离）按需下载
+  modelsStatus: () => ipcRenderer.invoke('models:status'),
+  modelsManifest: (payload) => ipcRenderer.invoke('models:manifest', payload),
+  modelsInstall: (payload) => ipcRenderer.invoke('models:install', payload),
+  modelsInstallLocal: (payload) => ipcRenderer.invoke('models:installLocal', payload),
+  modelsCancel: () => ipcRenderer.invoke('models:cancel'),
   rvcTrainStart: (opts) => ipcRenderer.invoke('rvctrain:start', opts),
   rvcTrainCancel: () => ipcRenderer.invoke('rvctrain:cancel'),
   rvcTrainList: () => ipcRenderer.invoke('rvctrain:list'),

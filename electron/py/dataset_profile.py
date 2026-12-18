@@ -168,50 +168,17 @@ def ff_probe(path, ffprobe=None, ffmpeg=None):
 
 
 def decode_audio(path, dur, remain, ffmpeg=None):
-    """返回 22050Hz 单声道 float32 波形；librosa 失败时用 ffmpeg 转临时 wav 再读。"""
+    """返回 22050Hz 单声道 float32 波形（soundfile + scipy 重采样，ffmpeg 兜底；不依赖 librosa）。"""
     import numpy as np
+    from audio_util import load_audio
     target = 22050
     lim = min(float(dur), float(remain) + 1.0) if dur and dur > 0 else None
-    tmp = ''
     try:
-        import librosa
-        try:
-            y, _ = librosa.load(path, sr=target, mono=True, duration=lim)
-            if y is not None and y.size > 0:
-                return y.astype(np.float32)
-        except Exception:
-            pass
-        if ffmpeg:
-            fd, tmp = tempfile.mkstemp(prefix='wv_prof_', suffix='.wav')
-            os.close(fd)
-            cmd = [ffmpeg, '-v', 'error', '-y', '-i', path]
-            if lim:
-                cmd += ['-t', str(round(lim + 0.5, 2))]
-            cmd += ['-ac', '1', '-ar', str(target), '-f', 'wav', tmp]
-            r = subprocess.run(cmd, capture_output=True, timeout=120)
-            if r.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 44:
-                try:
-                    import soundfile as sf
-                    wav, _ = sf.read(tmp, dtype='float32')
-                    if wav.ndim > 1:
-                        wav = wav.mean(axis=1)
-                    if wav.size > 0:
-                        return wav.astype(np.float32)
-                except Exception:
-                    try:
-                        y, _ = librosa.load(tmp, sr=target, mono=True)
-                        if y is not None and y.size > 0:
-                            return y.astype(np.float32)
-                    except Exception:
-                        pass
+        y = load_audio(path, target, mono=True, max_seconds=lim, ffmpeg=ffmpeg or '')
+        if y is not None and y.size > 0:
+            return y.astype(np.float32)
     except Exception:
         pass
-    finally:
-        if tmp:
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
     return None
 
 
@@ -227,7 +194,7 @@ def main():
     try:
         import numpy as np
         import soundfile as sf
-        import librosa
+        import pyworld  # noqa: F401
     except Exception as e:  # noqa: BLE001
         emit({'ok': False, 'error': '缺少依赖：' + repr(e)[:160]})
         return
@@ -324,7 +291,11 @@ def main():
     # ---- 能量 / 音量 ----
     hop = 512
     frame = 2048
-    rms = librosa.feature.rms(y=y, frame_length=frame, hop_length=hop)[0]
+    n_frames = 1 + y.size // hop
+    _pad = frame // 2
+    _yp = np.pad(y, (_pad, _pad), mode='reflect')
+    _frames = np.lib.stride_tricks.sliding_window_view(_yp, frame)[::hop][:n_frames]
+    rms = np.sqrt(np.mean(_frames ** 2, axis=1) + 1e-12)
     rms_db = 20.0 * np.log10(np.maximum(rms, 1e-8))
     silent_thr = -45.0
     non_silent = rms_db > silent_thr
@@ -342,10 +313,15 @@ def main():
     volume_db = round(mean_db, 1)
     clipping = bool(np.any(np.abs(y) > 0.999))
 
-    # ---- 音高（pyin 65~1000Hz）----
-    f0, voiced_flag, _ = librosa.pyin(y, fmin=65.0, fmax=1000.0, sr=sr, frame_length=frame, hop_length=hop)
+    # ---- 音高（pyworld dio 65~1000Hz，帧间隔对齐 hop）----
+    from audio_util import f0_pyworld
+    f0 = f0_pyworld(y, sr, 65.0, 1000.0, method='dio', frame_period_ms=1000.0 * hop / float(sr))
     f0 = np.asarray(f0, dtype=np.float64)
-    valid = np.isfinite(f0) & (f0 > 0)
+    if f0.size < n_frames:
+        f0 = np.pad(f0, (0, n_frames - f0.size))
+    elif f0.size > n_frames:
+        f0 = f0[:n_frames]
+    valid = f0 > 0
     voiced_frames = int(valid.sum())
     vocal_ratio = float(voiced_frames) / float(max(len(f0), 1))
     if voiced_frames >= 20:
@@ -376,7 +352,10 @@ def main():
         stability = 0.0
 
     # ---- 噪声：谱平坦度（均值/90 分位）+ 底噪与语音的 SNR ----
-    flat = librosa.feature.spectral_flatness(y=y, n_fft=frame, hop_length=hop)[0]
+    _win = np.hanning(frame).astype(np.float32)
+    _spec = np.abs(np.fft.rfft(_frames * _win, axis=1)).astype(np.float64)
+    _power = _spec ** 2 + 1e-10
+    flat = np.exp(np.mean(np.log(_power), axis=1)) / np.maximum(np.mean(_power, axis=1), 1e-12)
     flat_mean = float(np.mean(flat)) if flat.size else 0.0
     flat_p90 = float(np.percentile(flat, 90)) if flat.size else 0.0
     snr_db = float(np.percentile(rms_db, 90) - np.percentile(rms_db, 10))

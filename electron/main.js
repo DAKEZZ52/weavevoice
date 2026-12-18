@@ -312,7 +312,15 @@ function sevenZip() {
 }
 
 function payloadReady() {
-  return fs.existsSync(P('runtime/Scripts/python.exe')) && fs.existsSync(P('webui.py'));
+  try {
+    const root = payloadRoot();
+    const rt = pythonRuntime(root);
+    const pyOk = !!rt.exe && fs.existsSync(rt.exe);
+    const ffOk = fs.existsSync(path.join(root, 'runtime', 'ffmpeg.exe'));
+    if (pyOk && ffOk) return true;
+    // 旧布局兼容
+    return fs.existsSync(path.join(root, 'runtime', 'Scripts', 'python.exe')) && fs.existsSync(path.join(root, 'webui.py'));
+  } catch (_) { return false; }
 }
 
 function configFile() {
@@ -497,15 +505,27 @@ async function waitApi(timeoutMs) {
 // 整个目录搬到别处后它会去找旧路径（甚至旧机器上的 .python）。
 // 所以优先用 payload 自带的 base python + PYTHONPATH 指向 venv 的 site-packages，完全可搬移。
 function pythonRuntime(root) {
-  const baseExe = path.join(root, '.python', 'cpython-3.12-windows-x86_64-none', 'python.exe');
   const venvExe = path.join(root, 'runtime', 'Scripts', 'python.exe');
   const site = path.join(root, 'runtime', 'Lib', 'site-packages');
-  const useBase = fs.existsSync(baseExe) && fs.existsSync(site);
-  return {
-    exe: useBase ? baseExe : venvExe,
-    useBase,
-    site
-  };
+  // 精简基础包没有 runtime\Scripts（venv），直接用 payload\.python\cpython-*\python.exe + runtime\Lib\site-packages
+  let baseExe = '';
+  try {
+    const pdir = path.join(root, '.python');
+    if (fs.existsSync(pdir)) {
+      for (const d of fs.readdirSync(pdir)) {
+        const c = path.join(pdir, d, 'python.exe');
+        if (fs.existsSync(c)) { baseExe = c; break; }
+      }
+    }
+  } catch (_) {}
+  if (fs.existsSync(venvExe) && fs.existsSync(site)) {
+    return { exe: venvExe, useBase: false, site };
+  }
+  if (baseExe && fs.existsSync(site)) {
+    return { exe: baseExe, useBase: true, site };
+  }
+  // 兼容旧调用：venv 路径兜底
+  return { exe: venvExe, useBase: false, site };
 }
 
 function startApi() {
@@ -2746,11 +2766,39 @@ function httpsDownload(url, dest, onProgress) {
   });
 }
 
+// ---------- 训练包 / 音色目录 ----------
+function packRootDir() { return path.join(payloadRoot(), 'training'); }
+function packInstalled() { try { return fs.existsSync(path.join(packRootDir(), '.pack.json')); } catch (_) { return false; } }
+function trainingRvcRoot() {
+  if (!packInstalled()) return '';
+  const dir = packRootDir();
+  for (const c of [path.join(dir, 'rvc'), path.join(dir, 'RVC'), dir]) {
+    try { if (fs.existsSync(path.join(c, 'infer')) && fs.existsSync(path.join(c, 'train'))) return c; } catch (_) {}
+  }
+  return '';
+}
+function contentvecOnnxPath(voiceMeta) {
+  const cands = [];
+  try { if (readConfig && readConfig().slimOnnx) cands.push(path.join(payloadRoot(), 'onnx', 'contentvec-768.int8.onnx')); } catch (_) {}
+  if (voiceMeta && voiceMeta.contentvec_onnx) cands.push(voiceMeta.contentvec_onnx);
+  if (process.env.WEAVEVOICE_CONTENTVEC_ONNX) cands.push(process.env.WEAVEVOICE_CONTENTVEC_ONNX);
+  cands.push(path.join(payloadRoot(), 'onnx', 'contentvec-768.onnx'), path.join(payloadRoot(), 'onnx', 'contentvec-256.onnx'),
+    path.join(payloadRoot(), 'models', 'onnx', 'contentvec-768.onnx'), path.join(__dirname, '..', 'assets', 'onnx', 'contentvec-768.onnx'));
+  for (const c of cands) { try { if (fs.existsSync(c)) return c; } catch (_) {} }
+  return '';
+}
+let packMod = null, voicesMod = null, sharedModelsMod = null;
+
+try { packMod = require('./pack')({ ipcMain, app, fs, path, spawn, send, log, payloadRoot, dialog, mainWindow, readConfig, writeConfig }); } catch (err) { softFail(err); }
+try { voicesMod = require('./voices')({ ipcMain, app, fs, path, spawn, payloadRoot, pythonRuntime, pyScript, rvcRoot, dialog, coverOutputDir, log, mainWindow: () => mainWindow, trainingRvcRoot }); } catch (err) { softFail(err); }
+try { sharedModelsMod = require('./sharedModels')({ ipcMain, app, payloadRoot, fs, path, send, log, readConfig, writeConfig, dialog, mainWindow: () => mainWindow, mainWindowFn: () => mainWindow }); } catch (err) { softFail(err); }
+
 let rvcTrainMod = null;
 try {
   rvcTrainMod = require('./rvctrain')({
     ipcMain, send, rvcRoot, payloadRoot, pythonRuntime, fs, path, log, app, coverLog, coverOutputDir, notifyDone,
-    isGpuBusy: () => !!(rvcProc || trainProc || (singMod && singMod.isBusy && singMod.isBusy()))
+    isGpuBusy: () => !!(rvcProc || trainProc || (singMod && singMod.isBusy && singMod.isBusy())),
+    trainingRvcRoot, packInstalled, voices: voicesMod
   });
 } catch (err) { softFail(err) }
 
@@ -2761,6 +2809,7 @@ try {
     ipcMain, send, rvcRoot, payloadRoot, pythonRuntime, pyScript, asciiIndexPath, fs, path, log, app, dialog, shell,
     coverLog, coverOutputDir, notifyDone, readConfig, writeConfig,
     mainWindow: () => mainWindow,
+    packInstalled,
     // 6GB 显存：UVR / RVC / GPT-SoVITS 串行，有别的任务在跑就拒绝
     isGpuBusy: () => !!(rvcProc || trainProc || (rvcTrainMod && rvcTrainMod.isBusy && rvcTrainMod.isBusy())),
     // K歌转换前暂停 TTS 服务释放显存，结束后恢复
@@ -3039,26 +3088,55 @@ ipcMain.handle('pitch-hint', async (_e, payload) => {
 });
 ipcMain.handle('rvc:info', () => {
   const root = rvcRoot();
-  if (!root) return { ok: false, error: '没有找到 RVC 安装（需要包含 .venv 的目录）' };
+  const voices = (() => { try { return voicesMod ? voicesMod.list() : []; } catch (_) { return []; } })();
+  const trainingReady = !!(packMod && packMod.isInstalled());
+  if (!root && !voices.length) return { ok: false, error: '没有找到 RVC 安装（需要包含 .venv 的目录）' };
   const models = [];
-  const wdir = path.join(root, 'assets', 'weights');
-  if (fs.existsSync(wdir)) {
+  let pthSkipped = 0;
+  const wdir = root ? path.join(root, 'assets', 'weights') : '';
+  if (!trainingReady && wdir && fs.existsSync(wdir)) {
+    try { pthSkipped += fs.readdirSync(wdir).filter((f) => f.endsWith('.pth')).length; } catch (_) {}
+  }
+  // 基础包（未安装训练包）只认 model.onnx：.pth 需要训练包导出 ONNX 后再用
+  if (trainingReady && wdir && fs.existsSync(wdir)) {
     for (const f of fs.readdirSync(wdir)) {
       if (!f.endsWith('.pth')) continue;
       const full = path.join(wdir, f);
       const st = fs.statSync(full);
-      models.push({ name: f, path: full, sizeMB: +(st.size / 1048576).toFixed(1), mtime: st.mtimeMs });
+      const base = f.replace(/\.[^.]+$/, '');
+      const idir = path.join(root, 'assets', 'indices');
+      let indexPath = '';
+      try { if (fs.existsSync(idir)) { const hit = fs.readdirSync(idir).find((x) => x.endsWith('.index') && x.toLowerCase().includes(base.toLowerCase())); if (hit) indexPath = path.join(idir, hit); } } catch (_) {}
+      models.push({ name: f, path: full, sizeMB: +(st.size / 1048576).toFixed(1), mtime: st.mtimeMs, engine: 'pth', hasIndex: !!indexPath, indexPath });
     }
   }
   const idx = [];
-  const idir = path.join(root, 'assets', 'indices');
-  if (fs.existsSync(idir)) {
-    for (const f of fs.readdirSync(idir)) {
-      if (f.endsWith('.index')) idx.push({ name: f, path: path.join(idir, f) });
+  if (root) {
+    const idir = path.join(root, 'assets', 'indices');
+    if (fs.existsSync(idir)) {
+      for (const f of fs.readdirSync(idir)) {
+        if (f.endsWith('.index')) idx.push({ name: f, path: path.join(idir, f) });
+      }
     }
   }
+  // 音色目录（voices）：导入/训练/导出 ONNX 的模型与索引
+  for (const v of voices) {
+    try {
+      if (!trainingReady && v.engine !== 'onnx') { pthSkipped += 1; continue; }
+      const st = fs.statSync(v.model);
+      models.push({
+        name: v.name + (v.engine === 'onnx' ? '.onnx' : '.pth'), path: v.model, sizeMB: +(st.size / 1048576).toFixed(1),
+        mtime: st.mtimeMs, engine: v.engine, voiceId: v.id, hasIndex: !!v.hasIndex, indexPath: v.index || '',
+        sr: v.sampleRate || 0, dim: v.dim || 0, version: v.version || ''
+      });
+      if (v.hasIndex && v.index) idx.push({ name: v.id + '_index.index', path: v.index, voiceId: v.id });
+    } catch (_) {}
+  }
   models.sort((a, b) => b.mtime - a.mtime); // 最新的模型排最前
-  return { ok: true, root, models, indices: idx };
+  const hint = (!trainingReady && pthSkipped > 0)
+    ? ('基础包只支持 model.onnx：检测到 ' + pthSkipped + ' 个 .pth 模型，请安装训练包后用「导出 ONNX」转换（设置 → 音色目录 → 导出 ONNX）')
+    : '';
+  return { ok: true, root, models, indices: idx, voices: trainingReady ? voices : voices.filter((v) => v.engine === 'onnx'), baseOnly: !trainingReady, pthSkipped, hint };
 });
 
 // 定位打包后的 python 脚本（兼容 asar / 非 asar 两种打包）
@@ -3108,14 +3186,29 @@ ipcMain.handle('rvc:cancel', () => {
 });
 
 // ---------- 测声：音域与音色分析 ----------
+// RVC 推理补 index_k 支持（幂等）：通过环境变量 RVC_INDEX_K
+function ensureRvcIndexK(root) {
+  try {
+    const f = path.join(root, 'infer', 'vc', 'pipeline.py');
+    if (!fs.existsSync(f)) return;
+    let t = fs.readFileSync(f, 'utf8');
+    if (t.includes('RVC_INDEX_K') || !t.includes('index.search(npy, k=8)')) return;
+    t = t.replace('score, ix = index.search(npy, k=8)', 'k_search = max(1, int(os.environ.get("RVC_INDEX_K", "8") or 8))\n            score, ix = index.search(npy, k=k_search)');
+    fs.writeFileSync(f, t, 'utf8');
+  } catch (_) {}
+}
 ipcMain.handle('rvc:convert', async (_e, opts) => {
   if (rvcProc) return { ok: false, error: '正在处理中，请先停止' };
   if (singMod && singMod.isBusy()) return { ok: false, error: 'K歌任务正在运行，请等它结束再翻唱' };
+  const isOnnx = /\.onnx$/i.test(String(opts.model || ''));
+  if (!isOnnx && !(packMod && packMod.isInstalled())) {
+    return { ok: false, error: '基础包只支持 model.onnx：请安装训练包后用「导出 ONNX」把该 .pth 音色转换为 ONNX（设置 → 音色目录 → 导出 ONNX）' };
+  }
   const root = rvcRoot();
-  if (!root) return { ok: false, error: '没有找到 RVC 安装' };
+  if (!root && !isOnnx) return { ok: false, error: '没有找到 RVC 安装' };
   const input = String(opts.input || '');
   coverLog('=== 开始转换 === 输入=' + input + ' 模型=' + String(opts.model || '') + ' 索引=' + (opts.index ? '有' : '无') + ' indexRate=' + opts.indexRate + ' protect=' + opts.protect + ' pitch=' + opts.pitch + ' balance=' + opts.balance + ' autoMix=' + opts.autoMix + ' separate=' + opts.separate);
-  writeConfig({ coverLast: { input, model: String(opts.model || ''), index: String(opts.index || ''), indexRate: Number(opts.indexRate), protect: Number(opts.protect), pitch: Number(opts.pitch) || 0, balance: Number(opts.balance), autoMix: opts.autoMix !== false, separate: opts.separate !== false } });
+  writeConfig({ coverLast: { input, model: String(opts.model || ''), index: String(opts.index || ''), indexRate: Number(opts.indexRate), protect: Number(opts.protect), indexK: Number(opts.indexK) || 8, pitch: Number(opts.pitch) || 0, balance: Number(opts.balance), autoMix: opts.autoMix !== false, separate: opts.separate !== false } });
   if (!fs.existsSync(input)) { coverLog('输入文件不存在，终止'); return { ok: false, error: '输入文件不存在' }; }
 
   const payload = payloadRoot();
@@ -3153,10 +3246,17 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
           if (o.type === 'error') throw new Error(o.message);
         } catch (err) { softFail(err) }
       }
-      if (!done) throw new Error('人声分离失败: ' + (r.err || '').slice(-200));
-      log('翻唱：分离完成 ' + Math.round((Date.now() - sepStart) / 1000) + 's code=' + r.code);
-      vocal = done.vocal;
-      inst = done.inst;
+      if (!done) {
+        const why = String(r.out || '').slice(-200) || String(r.err || '').slice(-200);
+        log('翻唱：人声分离失败，降级为不分离：' + why);
+        coverLog('阶段：分离失败，降级为不分离（直接用原曲）');
+        vocal = input;
+        inst = '';
+      } else {
+        log('翻唱：分离完成 ' + Math.round((Date.now() - sepStart) / 1000) + 's code=' + r.code);
+        vocal = done.vocal;
+        inst = done.inst;
+      }
     }
 
     send2('loading-model');
@@ -3166,30 +3266,54 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
     await new Promise((res) => setTimeout(res, 2500));
 
     const conv = path.join(work, 'converted_vocal.wav');
-    const idxArg = [];
-    if (opts.index) {
-      const ap = asciiIndexPath(opts.index);
-      if (ap) idxArg.push('--index', ap, '--index-rate', String(Number(opts.indexRate) || 0.75));
+    let idxPath = String(opts.index || '');
+    if (!idxPath) { const sib = path.join(path.dirname(String(opts.model || '')), 'index.index'); try { if (fs.existsSync(sib)) idxPath = sib; } catch (_) {} }
+    const indexK = Math.max(1, Math.min(64, Number(opts.indexK) || 8));
+    let convCmd, convArgs, convOpts;
+    if (isOnnx) {
+      // ---- 基础包 ONNX 推理（不依赖 torch）----
+      const cv = contentvecOnnxPath(null);
+      if (!cv) throw new Error('缺少 ContentVec ONNX（基础包需要 payload/onnx/contentvec-768.onnx）');
+      let onnxModel2 = String(opts.model);
+      try { const cfg = readConfig() || {}; if (cfg.slimOnnx) { const si = onnxModel2.replace(/\.onnx$/i, '.int8.onnx'); if (fs.existsSync(si)) onnxModel2 = si; } } catch (_) {}
+      const envO = Object.assign({}, process.env, {
+        PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+        PATH: path.join(payload, 'runtime') + ';' + process.env.PATH, PYTHONPATH: py.useBase ? py.site : ''
+      });
+      convArgs = ['-u', pyScript('rvc_onnx.py'), '--model-onnx', onnxModel2, '--contentvec-onnx', cv,
+        '--input', vocal, '--output', conv, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'dio',
+        '--pitch', String(Number(opts.pitch) || 0), '--protect', String(Number(opts.protect) || 0.33),
+        '--index-rate', String(Number(opts.indexRate) || 0), '--index-k', String(indexK)];
+      if (idxPath && fs.existsSync(idxPath)) { const ap = asciiIndexPath(idxPath); if (ap) convArgs.push('--index', ap); }
+      convCmd = py.exe;
+      convOpts = { env: envO, windowsHide: true };
     } else {
-      idxArg.push('--index-rate', '0');
+      ensureRvcIndexK(root);
+      const idxArg = [];
+      if (idxPath && fs.existsSync(idxPath)) {
+        const ap = asciiIndexPath(idxPath);
+        if (ap) idxArg.push('--index', ap, '--index-rate', String(Number(opts.indexRate) || 0.75));
+      } else {
+        idxArg.push('--index-rate', '0');
+      }
+      // 程序自装的 RVC 用的是 payload 里的 python（依赖在 payload\runtime\Lib\site-packages）
+      const rvcPyPath = rvcLocal
+        ? [root, py.useBase ? py.site : '', path.join(root, '.pylibs')].filter(Boolean).join(';')
+        : root;
+      const env2 = Object.assign({}, process.env, {
+        PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+        RVC_CUDA_GRAPH: '0', RVC_INDEX_K: String(indexK), PYTHONPATH: rvcPyPath
+      });
+      convCmd = rvcPy;
+      convArgs = ['-u', '-m', 'infer.cli', '--model', String(opts.model),
+        '--input', vocal, '--output', conv, '--f0-method', 'rmvpe', '--protect', String(Number(opts.protect) || 0.33),
+        '--pitch', String(Number(opts.pitch) || 0), '--format', 'wav', '--overwrite'].concat(idxArg);
+      convOpts = { cwd: root, env: env2, windowsHide: true };
     }
-    // 程序自装的 RVC 用的是 payload 里的 python（依赖在 payload\runtime\Lib\site-packages）
-    // 本地 .venv 版的 RVC 依赖在 venv 内部，只需要把 RVC 根目录加进来
-    const rvcPyPath = rvcLocal
-      ? [root, py.useBase ? py.site : '', path.join(root, '.pylibs')].filter(Boolean).join(';')
-      : root;
-    const env2 = Object.assign({}, process.env, {
-      PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
-      RVC_CUDA_GRAPH: '0',
-      PYTHONPATH: rvcPyPath
-    });
     send2('converting');
-    coverLog('阶段：转换音色 开始 → ' + path.basename(conv));
+    coverLog('阶段：转换音色 开始 → ' + path.basename(conv) + (isOnnx ? '（ONNX 基础引擎）' : ''));
     log('翻唱：开始转换 ' + path.basename(vocal));
-    const proc = spawn(rvcPy, ['-u', '-m', 'infer.cli', '--model', String(opts.model),
-      '--input', vocal, '--output', conv, '--f0-method', 'rmvpe', '--protect', String(Number(opts.protect) || 0.33),
-      '--pitch', String(Number(opts.pitch) || 0), '--format', 'wav', '--overwrite'].concat(idxArg),
-      { cwd: root, env: env2, windowsHide: true });
+    const proc = spawn(convCmd, convArgs, convOpts);
     rvcProc = proc;
     const res = await new Promise((resolve) => {
       let err = '';

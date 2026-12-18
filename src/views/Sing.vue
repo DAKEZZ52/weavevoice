@@ -499,6 +499,7 @@ onUnmounted(() => {
           <option v-for="m in (info.models || [])" :key="m.path" :value="m.path">{{ m.name }} · {{ m.sizeMB }}MB</option>
         </select>
         <div class="muted small" style="margin-top:2px">{{ cacheLabel('models', '本地模型列表') }}</div>
+        <div class="muted small" v-if="info.hint" style="color:var(--warn)">{{ info.hint }}</div>
         <label class="insp-label" style="margin-top:6px">检索索引</label>
         <select v-model="index" class="sel">
           <option value="">不使用索引</option>

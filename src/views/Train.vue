@@ -3,6 +3,44 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import Slider from '../components/Slider.vue';
 
 const support = ref({ ok: false, hasTrain: false, error: '' });
+// 训练包（按需下载）：未安装时点开始训练弹安装引导
+const pack = ref({ status: 'checking', installed: false, percent: 0 });
+const packPrompt = ref(false);
+const packBusy = ref(false);
+const packMsg = ref('');
+function fmtBytes(n) { const v = Number(n) || 0; if (v >= 1073741824) return (v / 1073741824).toFixed(2) + ' GB'; if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB'; if (v >= 1024) return (v / 1024).toFixed(0) + ' KB'; return v + ' B'; }
+function packStatusText(p) { const m = { not_installed: '未安装', downloading: '下载中', installing: '安装中', installed: '已安装', failed: '安装失败', corrupt: '已损坏', update_available: '可更新', checking: '检查中' }; return m[p && p.status] || (p && p.status) || ''; }
+async function loadPack(refresh) {
+  try { const r = await window.api.packStatus({ refresh: !!refresh }); if (r) pack.value = r; } catch (_) {}
+}
+async function cancelPack() { try { await window.api.packCancel(); } catch (_) {} await loadPack(); }
+async function downloadPack() {
+  packBusy.value = true; packMsg.value = '';
+  try {
+    const r = await window.api.packInstall({});
+    if (r && r.ok === false && !r.canceled) packMsg.value = r.error || '下载安装失败';
+    if (r && r.ok) { packPrompt.value = false; support.value = await window.api.rvcTrainSupport(); }
+  } catch (e) { packMsg.value = String(e && e.message || e); }
+  finally { packBusy.value = false; await loadPack(); }
+}
+async function installPackLocal() {
+  packBusy.value = true; packMsg.value = '';
+  try {
+    const r = await window.api.packInstallLocal({});
+    if (r && r.ok === false && !r.canceled) packMsg.value = r.error || '本地安装失败';
+    if (r && r.ok) { packPrompt.value = false; support.value = await window.api.rvcTrainSupport(); }
+  } catch (e) { packMsg.value = String(e && e.message || e); }
+  finally { packBusy.value = false; await loadPack(); }
+}
+async function importExistingModel() {
+  packMsg.value = '';
+  try {
+    const r = await window.api.voicesImport({});
+    if (r && r.ok) { packMsg.value = '已导入音色：' + (r.voice && r.voice.name) + '（可直接去翻唱/跟唱使用）'; packPrompt.value = false; }
+    else if (r && !r.canceled) packMsg.value = r.error || '导入失败';
+  } catch (e) { packMsg.value = String(e && e.message || e); }
+}
+
 const exps = ref([]);
 const resumeExp = ref('');
 const inputDir = ref('');
@@ -89,6 +127,12 @@ function clearNewDir() { inputDir.value = ''; profile.value = null; profileErr.v
 
 async function start() {
   if (running.value) return;
+  if (!(pack.value && pack.value.installed)) {
+    packPrompt.value = true;
+    packMsg.value = '';
+    loadPack(true);
+    return;
+  }
   error.value = '';
   result.value = null;
   logs.value = [];
@@ -136,6 +180,8 @@ async function previewSong() {
 async function cancel() { await window.api.rvcTrainCancel(); }
 
 onMounted(async () => {
+  await loadPack();
+  offs.push(window.api.on('pack:status', (p) => { if (p) pack.value = p; }));
   support.value = await window.api.rvcTrainSupport();
   try { const l = await window.api.rvcTrainList(); if (l && l.ok) exps.value = l.exps || []; } catch (_) {}
   if (support.value && support.value.has48k === false && support.value.has40k) sr.value = 40000;
@@ -177,8 +223,14 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
       </div>
 
       <div class="lib-sec">
-        <div class="lib-label">RVC 训练组件</div>
-        <div class="muted small">{{ support.hasTrain ? '已就绪' : (support.error || '未安装') }}</div>
+        <div class="lib-label">训练包 <span class="muted">{{ packStatusText(pack) }}<template v-if="pack.version"> · v{{ pack.version }}</template></span></div>
+        <div class="muted small" v-if="pack.status === 'downloading'">{{ Math.round(pack.percent || 0) }}% · {{ fmtBytes(pack.received) }}/{{ fmtBytes(pack.total) }}<template v-if="pack.etaSec"> · 剩余约 {{ pack.etaSec }} 秒</template></div>
+        <div class="muted small" v-else>{{ pack.installed ? ('已安装 · 占用 ' + fmtBytes(pack.diskBytes)) : '未安装（按需下载，不装也能用翻唱/跟唱）' }}</div>
+        <div class="muted small" v-if="pack.status === 'downloading' || pack.status === 'installing'"><button class="btn mini" @click="cancelPack">取消</button></div>
+        <div class="muted small" v-if="!pack.installed && pack.status !== 'downloading' && pack.status !== 'installing'">
+          <button class="btn mini" @click="packPrompt = true; loadPack(true)">安装训练包</button>
+          <button class="btn mini" style="margin-left:4px" @click="importExistingModel">导入已有模型</button>
+        </div>
       </div>
 
       <div class="lib-sec grow">
@@ -320,6 +372,23 @@ onUnmounted(() => { offs.forEach((f) => { try { f(); } catch (_) {} }); if (time
         <Slider v-model="threads" :min="2" :max="12" :step="1" />
       </div>
     </aside>
+    <!-- 训练包安装引导 -->
+    <div v-if="packPrompt" style="position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:80" @click.self="packPrompt = false">
+      <div style="width:min(520px,94vw);background:var(--panel,#fff);border:1px solid var(--line,#ddd);border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:8px">
+        <div style="font-size:15px;font-weight:700">训练包未安装</div>
+        <div class="muted small" v-if="pack.status === 'downloading'">{{ packStatusText(pack) }} {{ Math.round(pack.percent || 0) }}% · {{ fmtBytes(pack.received) }} / {{ fmtBytes(pack.total) }}<template v-if="pack.etaSec"> · 剩余约 {{ pack.etaSec }} 秒</template></div>
+        <div class="muted small" v-else>训练需要训练包（PyTorch/CUDA、RVC 训练流水线、索引构建与 ONNX 导出脚本）<template v-if="pack.latest && pack.latest.size">，约 {{ fmtBytes(pack.latest.size) }}</template>，下载 + 解压需要约 2.5 倍磁盘空间。不安装训练包不影响翻唱、跟唱、练唱、评分与已有模型导入使用。</div>
+        <div class="muted small" style="color:var(--err)" v-if="packMsg">{{ packMsg }}</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:4px">
+          <button class="btn primary" :disabled="packBusy || pack.status === 'downloading' || pack.status === 'installing'" @click="downloadPack">{{ pack.status === 'downloading' ? '下载中…' : (pack.status === 'installing' ? '安装中…' : '下载并安装训练包') }}</button>
+          <button class="btn" :disabled="packBusy || pack.status === 'downloading' || pack.status === 'installing'" @click="installPackLocal">从本地压缩包安装…</button>
+          <button class="btn" @click="importExistingModel">只导入已有模型</button>
+          <button class="btn" v-if="pack.status === 'downloading' || pack.status === 'installing'" @click="cancelPack">取消</button>
+          <button class="btn" @click="packPrompt = false">稍后再说</button>
+        </div>
+        <button class="btn mini" v-if="pack.status === 'downloading' || pack.status === 'installing'" style="display:none">.</button>
+      </div>
+    </div>
   </div>
 </template>
 

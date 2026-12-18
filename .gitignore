@@ -1,4 +1,4 @@
-node_modules/
+﻿node_modules/
 release/
 build/*.blockmap
 payload.7z
@@ -10,3 +10,19 @@ tools/
 train_data/
 *.part
 __pycache__/
+# release / staging (large, never commit)
+build/payload/
+_slim/
+_train_pack/
+_backup/
+wv_*/
+wv-*/
+payload/onnx/
+**/payload/onnx/
+**/payload/onnx/*.onnx
+training/
+**/training/
+training.staging-*/
+training.old-*/
+Switch Output/
+docs/发版检查-*.txt

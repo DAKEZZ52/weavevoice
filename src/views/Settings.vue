@@ -75,6 +75,108 @@ async function fixEnv(check) {
     envMsg.value = check.fix || '按提示处理后点「重新检查」';
   }
 }
+// ---------- 训练包（按需下载） ----------
+const pack = ref({ status: 'checking', percent: 0, installed: false });
+const packMsg = ref('');
+const packSource = ref('');
+let packOff = null;
+function fmtBytes(n) { const v = Number(n) || 0; if (v >= 1073741824) return (v / 1073741824).toFixed(2) + ' GB'; if (v >= 1048576) return (v / 1048576).toFixed(1) + ' MB'; if (v >= 1024) return (v / 1024).toFixed(0) + ' KB'; return v + ' B'; }
+function packStatusText(p) {
+  const map = { not_installed: '未安装', downloading: '下载中', installing: '安装中', installed: '已安装', failed: '安装失败', corrupt: '已损坏', update_available: '可更新', checking: '检查中' };
+  return map[p && p.status] || (p && p.status) || '未知';
+}
+async function loadPack(refresh) {
+  try {
+    const r = await window.api.packStatus({ refresh: !!refresh });
+    if (r) { pack.value = r; if (r.error && r.status === 'failed') packMsg.value = r.error; }
+    if (r && r.manifestUrl && !packSource.value) packSource.value = r.manifestUrl;
+  } catch (e) { packMsg.value = String(e && e.message || e); }
+}
+async function packDoInstall() {
+  packMsg.value = '';
+  try { const r = await window.api.packInstall({}); if (r && !r.ok && r.canceled !== true) packMsg.value = r.error || '安装失败'; } catch (e) { packMsg.value = String(e && e.message || e); }
+  await loadPack();
+}
+async function packDoLocal() {
+  packMsg.value = '';
+  try { const r = await window.api.packInstallLocal({}); if (r && r.ok === false && !r.canceled) packMsg.value = r.error || '本地安装失败'; } catch (e) { packMsg.value = String(e && e.message || e); }
+  await loadPack();
+}
+async function packDoCancel() { try { await window.api.packCancel(); } catch (_) {} await loadPack(); }
+async function packDoUninstall() { try { const r = await window.api.packUninstall(); if (r && r.ok === false) packMsg.value = r.error || ''; } catch (_) {} await loadPack(); }
+async function packDoCheck() { packMsg.value = ''; try { const r = await window.api.packCheck(); if (r && !r.ok) packMsg.value = r.error || '获取清单失败'; } catch (e) { packMsg.value = String(e && e.message || e); } await loadPack(); }
+async function packDoSaveSource() {
+  packMsg.value = '';
+  try { const r = await window.api.packSetSource({ manifestUrl: packSource.value }); if (r && r.ok) { packMsg.value = '清单地址已保存'; await loadPack(); } else packMsg.value = (r && r.error) || '保存失败'; } catch (e) { packMsg.value = String(e && e.message || e); }
+}
+// ---------- 音色目录（模型 + 索引） ----------
+const voices = ref([]);
+const voiceMsg = ref('');
+async function loadVoices() {
+  try { const r = await window.api.voicesList(); if (r && r.ok) voices.value = r.voices || []; } catch (_) {}
+}
+async function voiceImport() {
+  voiceMsg.value = '';
+  try {
+    const r = await window.api.voicesImport({});
+    if (r && r.canceled) return;
+    if (r && r.ok) { voiceMsg.value = '已导入：' + (r.voice && r.voice.name); await loadVoices(); refreshRvc(); } else voiceMsg.value = (r && r.error) || '导入失败';
+  } catch (e) { voiceMsg.value = String(e && e.message || e); }
+}
+async function voiceDelete(v) {
+  if (!window.confirm('删除音色「' + (v.name || v.id) + '」及其模型/索引？')) return;
+  const r = await window.api.voicesDelete({ id: v.id });
+  if (r && r.ok) { await loadVoices(); refreshRvc(); } else voiceMsg.value = (r && r.error) || '删除失败';
+}
+async function voiceExport(v) {
+  voiceMsg.value = '';
+  const r = await window.api.voicesExport({ id: v.id });
+  voiceMsg.value = r && r.ok ? ('已导出音色包：' + r.path) : ((r && r.error) || '导出失败');
+}
+async function voiceExportOnnx(v) {
+  voiceMsg.value = '正在导出 ONNX（需要训练包）…';
+  try {
+    const r = await window.api.voicesExportOnnx({ model: v.modelPth || v.model, id: v.id, name: v.name, out: v.modelOnnx || (v.modelPth || v.model).replace(/\.pth$/i, '') + '.onnx' });
+    voiceMsg.value = r && r.ok ? ('ONNX 导出完成：' + (r.out || '')) : ((r && r.error) || '导出失败');
+    await loadVoices();
+  } catch (e) { voiceMsg.value = String(e && e.message || e); }
+}
+// ---------- 共用基础模型（ContentVec / MDX 分离，按需下载） ----------
+const sharedModels = ref([]);
+const sharedMsg = ref('');
+const sharedManifest = ref('');
+const sharedProgress = ref({});
+const slimOnnx = ref(false);
+async function saveSlimOnnx() {
+  try { await window.api.configSet({ slimOnnx: !!slimOnnx.value }); } catch (_) {}
+}
+let sharedOff = null;
+async function loadSharedModels() {
+  try { const r = await window.api.modelsStatus(); if (r && r.ok) sharedModels.value = r.models || []; } catch (_) {}
+}
+async function installShared(m) {
+  sharedMsg.value = '';
+  sharedProgress.value = {};
+  try {
+    const r = await window.api.modelsInstall({ ids: [m.id] });
+    const res = (r && r.results || [])[0];
+    if (r && r.ok) sharedMsg.value = '已安装：' + m.name; else sharedMsg.value = (res && res.error) || (r && r.error) || '下载失败';
+  } catch (e) { sharedMsg.value = String(e && e.message || e); }
+  await loadSharedModels();
+}
+async function installSharedLocal(m) {
+  sharedMsg.value = '';
+  try {
+    const r = await window.api.modelsInstallLocal({ id: m.id });
+    sharedMsg.value = r && r.ok ? ('已从本地安装：' + m.name) : ((r && r.canceled) ? '' : ((r && r.error) || '安装失败'));
+  } catch (e) { sharedMsg.value = String(e && e.message || e); }
+  await loadSharedModels();
+}
+async function saveSharedManifest() {
+  sharedMsg.value = '';
+  try { const r = await window.api.modelsManifest({ url: sharedManifest.value }); sharedMsg.value = r && r.ok ? '共用模型清单已保存' : ((r && r.error) || '保存失败'); } catch (e) { sharedMsg.value = String(e && e.message || e); }
+  await loadSharedModels();
+}
 const toneBusy = ref(false);
 const meterOn = ref(false);
 const meterLevel = ref(0);
@@ -359,6 +461,12 @@ onMounted(async () => {
     if (cfg && ['loose', 'standard', 'strict'].includes(cfg.singDifficulty)) ratingLevel.value = cfg.singDifficulty;
   } catch (_) {}
   await refresh();
+  await loadPack();
+  await loadVoices();
+  await loadSharedModels();
+  try { const cfg = await window.api.configGet(); if (cfg && cfg.slimOnnx) slimOnnx.value = true; } catch (_) {}
+  try { sharedOff = window.api.on('models:progress', (p) => { if (p && p.id) sharedProgress.value = Object.assign({}, sharedProgress.value, { [p.id]: p }); }); } catch (_) {}
+  try { packOff = window.api.on('pack:status', (p) => { if (p) pack.value = p; }); } catch (_) {}
   // 音频设置
   await loadAudioState();
   audioReady = true;
@@ -374,6 +482,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  try { if (packOff) packOff(); } catch (_) {}
+  try { if (sharedOff) sharedOff(); } catch (_) {}
   stopMeter();
   if (audioSaveTimer) { clearTimeout(audioSaveTimer); audioSaveTimer = null; }
   try { toneCtx && toneCtx.close(); } catch (_) {}
@@ -533,7 +643,91 @@ onUnmounted(() => {
         <div class="muted small" v-if="diagMsg" style="margin-top:4px;word-break:break-all">{{ diagMsg }}</div>
       </section>
 
+<section class="card">
+        <div class="head">
+          <span>训练包（按需下载）</span>
+          <div class="head-actions">
+            <span class="muted">{{ packStatusText(pack) }}<template v-if="pack.version"> · v{{ pack.version }}</template><template v-if="pack.diskBytes"> · 占用 {{ fmtBytes(pack.diskBytes) }}</template></span>
+          </div>
+        </div>
+        <div v-if="pack.status === 'downloading'" class="muted small">
+          下载中 {{ Math.round(pack.percent || 0) }}% · {{ fmtBytes(pack.received) }} / {{ fmtBytes(pack.total) }}<template v-if="pack.speedBps"> · {{ fmtBytes(pack.speedBps) }}/s</template><template v-if="pack.etaSec"> · 剩余约 {{ pack.etaSec }} 秒</template>
+        </div>
+        <div v-else-if="pack.status === 'installing'" class="muted small">安装中（解压 + 校验）…</div>
+        <div v-else-if="pack.error" class="muted small" style="color:var(--err)">{{ pack.error }}</div>
+        <div class="muted small">训练包包含 PyTorch/CUDA、RVC 训练流水线、索引构建与 ONNX 导出脚本；不安装也能正常唱歌/翻唱/跟唱（导入已有模型即可）。</div>
+        <div class="row" style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+          <button class="btn mini primary" v-if="pack.status === 'not_installed' || pack.status === 'failed' || pack.status === 'corrupt' || pack.status === 'update_available'" @click="packDoInstall">{{ pack.status === 'update_available' ? '下载更新' : '下载安装' }}</button>
+          <button class="btn mini" v-if="pack.status === 'downloading' || pack.status === 'installing'" @click="packDoCancel">取消</button>
+          <button class="btn mini" v-if="pack.status === 'installed' || pack.status === 'update_available' || pack.status === 'corrupt'" @click="packDoUninstall">卸载</button>
+          <button class="btn mini" @click="packDoLocal">从本地压缩包安装…</button>
+          <button class="btn mini" @click="packDoCheck">检查更新</button>
+        </div>
+        <div class="row" style="display:flex;gap:6px;align-items:center;margin-top:6px">
+          <span class="muted small">清单地址</span>
+          <input class="inp" style="flex:1;min-width:120px;height:26px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--text);padding:0 6px" v-model="packSource" placeholder="https://…/training-manifest.json 或本地路径" />
+          <button class="btn mini" @click="packDoSaveSource">保存</button>
+        </div>
+        <div class="muted small" v-if="packMsg" style="margin-top:4px;word-break:break-all">{{ packMsg }}</div>
+      </section>
+
       <section class="card">
+        <div class="head">
+          <span>音色目录（模型 + 检索索引）</span>
+          <div class="head-actions">
+            <button class="btn mini" @click="voiceImport">导入已有模型…</button>
+            <button class="btn mini" @click="loadVoices">刷新</button>
+          </div>
+        </div>
+        <div class="list" v-if="voices.length">
+          <div v-for="v in voices" :key="v.id" class="row">
+            <span class="badge" :class="v.engine === 'onnx' ? 'model' : ''">{{ v.engine === 'onnx' ? 'ONNX' : 'PTH' }}</span>
+            <span class="name mono" :title="v.dir">{{ v.name }}</span>
+            <span class="badge" v-if="v.hasIndex">含检索索引{{ v.indexVectors ? (' ' + v.indexVectors) : '' }}</span>
+            <span class="badge" v-if="slimOnnx && v.modelPth && !v.hasInt8" style="color:var(--warn);border-color:var(--warn)">缺 int8 · 回退 fp32</span>
+            <span class="badge" v-else>无索引</span>
+            <span class="meta">{{ v.sampleRate ? (v.sampleRate + ' Hz') : '' }} {{ v.sr || '' }} · {{ v.modelSizeMB || '?' }} MB</span>
+            <button class="btn mini" @click="voiceExport(v)">导出包</button>
+            <button class="btn mini" v-if="v.modelPth" @click="voiceExportOnnx(v)">导出 ONNX</button>
+            <button class="btn mini danger" @click="voiceDelete(v)">删除</button>
+          </div>
+        </div>
+        <div class="empty" v-else>
+          <b>音色目录还是空的</b>
+          点「导入已有模型…」可选 .pth / .onnx 和同名 .index；训练完成后会自动登记到这里（含检索索引）。
+        </div>
+        <div class="muted small" v-if="voiceMsg" style="margin-top:4px;word-break:break-all">{{ voiceMsg }}</div>
+      </section>
+
+<section class="card">
+        <div class="head">
+          <span>共用基础模型（按需下载）</span>
+          <div class="head-actions">
+            <button class="btn mini" @click="loadSharedModels">刷新</button>
+          </div>
+        </div>
+        <div class="list" v-if="sharedModels.length">
+          <div v-for="m in sharedModels" :key="m.id" class="row">
+            <span class="badge" :class="m.installed ? '' : 'model'">{{ m.installed ? '已就绪' : '未下载' }}</span>
+            <span class="name mono" :title="m.path" :style="(m.id && m.id.indexOf('-int8') >= 0 && !m.installed) ? 'opacity:.55' : ''">{{ m.name }}</span>
+            <span class="meta" v-if="m.id && m.id.indexOf('-int8') >= 0 && !m.installed" title="可选量化模型；未安装时省空间模式自动回退 fp32">可选 · 缺文件时回退 fp32</span>
+            <span class="meta">{{ m.installed ? fmtBytes(m.size) : (m.expectedSize ? fmtBytes(m.expectedSize) : '待下载') }}</span>
+            <span class="meta" v-if="sharedProgress[m.id] && sharedProgress[m.id].stage === 'downloading'">{{ sharedProgress[m.id].percent || 0 }}% · {{ fmtBytes(sharedProgress[m.id].received) }}/{{ fmtBytes(sharedProgress[m.id].total) }}</span>
+            <button class="btn mini primary" v-if="!m.installed" @click="installShared(m)">下载</button>
+            <button class="btn mini" v-if="!m.installed" @click="installSharedLocal(m)">从本地选择…</button>
+          </div>
+        </div>
+        <label class="muted small" style="display:flex;align-items:center;gap:6px;margin:6px 0"><input type="checkbox" v-model="slimOnnx" @change="saveSlimOnnx" /> 省空间模式（实验性 int8：ContentVec + 音色 model.int8.onnx，默认关闭）</label>
+        <div class="muted small">下载带 SHA-256 校验、断点续传与磁盘空间预检；默认保存到 payload/onnx。{{ sharedModels.some(m => !m.installed) ? '未下载时 ONNX 分离 / 翻唱跟唱会提示缺少模型。' : '' }}</div>
+        <div class="row" style="display:flex;gap:6px;align-items:center;margin-top:6px">
+          <span class="muted small">清单地址</span>
+          <input class="inp" style="flex:1;min-width:120px;height:26px;border:1px solid var(--line);border-radius:5px;background:var(--panel);color:var(--text);padding:0 6px" v-model="sharedManifest" placeholder="https://…/models-manifest.json" />
+          <button class="btn mini" @click="saveSharedManifest">保存</button>
+        </div>
+        <div class="muted small" v-if="sharedMsg" style="margin-top:4px;word-break:break-all">{{ sharedMsg }}</div>
+      </section>
+
+            <section class="card">
         <div class="head">
           <span>RVC 模型</span>
           <div class="head-actions">
@@ -549,6 +743,8 @@ onUnmounted(() => {
           <div v-for="m in rvc.models" :key="m.path" class="row">
             <span class="badge model">RVC</span>
             <span class="name mono" :title="m.path">{{ m.name }}</span>
+            <span class="badge" v-if="m.engine === 'onnx'">ONNX</span>
+            <span class="badge" v-if="m.hasIndex">含索引</span>
             <span class="meta">{{ m.sizeMB }} MB</span>
             <span class="meta">{{ fmtDate(m.mtime) }}</span>
             <button class="btn mini danger" @click="deleteModel(m)">删除</button>

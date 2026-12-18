@@ -358,14 +358,30 @@ module.exports = function setupSing(ctx) {
     try { return !!(ctx.isGpuBusy && ctx.isGpuBusy()); } catch (_) { return false; }
   }
 
+  // 为 RVC 推理补上 index_k（通过环境变量 RVC_INDEX_K），幂等
+  function ensureRvcIndexK(root) {
+    try {
+      const f = path.join(root, 'infer', 'vc', 'pipeline.py');
+      if (!fs.existsSync(f)) return;
+      let t = fs.readFileSync(f, 'utf8');
+      if (t.includes('RVC_INDEX_K') || !t.includes('index.search(npy, k=8)')) return;
+      t = t.replace('score, ix = index.search(npy, k=8)', 'k_search = max(1, int(os.environ.get("RVC_INDEX_K", "8") or 8))\n            score, ix = index.search(npy, k=k_search)');
+      fs.writeFileSync(f, t, 'utf8');
+    } catch (_) {}
+  }
+
   async function doPrepare(opts) {
     const dir = dirOf(opts && opts.id);
     const meta = dir && readMeta(dir);
     if (!meta) return { ok: false, error: '没有找到歌曲缓存，请重新导入歌曲' };
     const model = String((opts && opts.model) || '');
-    if (!model || !exists(model)) return { ok: false, error: '先选一个音色模型（.pth）' };
+    if (!model || !exists(model)) return { ok: false, error: '先选一个音色模型（.pth 或 .onnx）' };
+    const isOnnx = /\.onnx$/i.test(model);
+    if (!isOnnx && ctx.packInstalled && !ctx.packInstalled()) {
+      return { ok: false, error: '基础包只支持 model.onnx：请安装训练包后用「导出 ONNX」把该 .pth 音色转换为 ONNX（设置 → 音色目录 → 导出 ONNX）' };
+    }
     const root = rvcRoot();
-    if (!root) return { ok: false, error: '还没有安装 RVC 环境' };
+    if (!isOnnx && !root) return { ok: false, error: '还没有安装 RVC 环境' };
     if (busyRef.value) return { ok: false, error: 'K歌正在处理中' };
     if (ctx.taskRunning && ctx.taskRunning()) return { ok: false, error: '有其它任务在运行（翻唱/训练），等它结束再试' };
 
@@ -375,6 +391,7 @@ module.exports = function setupSing(ctx) {
     const pitch = Number(opts.pitch) || 0;
     const protect = Number(opts.protect);
     const indexRate = Number(opts.indexRate);
+    const indexK = Math.max(1, Math.min(64, Number(opts.indexK) || 8));
     const index = String(opts.index || '');
     const payload = payloadRoot();
     const ff = ffBin();
@@ -386,8 +403,8 @@ module.exports = function setupSing(ctx) {
     const t0 = Date.now();
     try {
       // 1) UVR 分离
-      const vocals = path.join(dir, 'vocals.wav');
-      const inst = path.join(dir, 'inst.wav');
+      let vocals = path.join(dir, 'vocals.wav');
+      let inst = path.join(dir, 'inst.wav');
       if (!exists(vocals) || !exists(inst)) {
         say('separating', { message: '分离人声 / 伴奏…' });
         slog('开始分离 ' + meta.name);
@@ -413,25 +430,33 @@ module.exports = function setupSing(ctx) {
         }
         if (!done || !exists(done.vocal) || !exists(done.inst)) {
           rmrf(tmp);
-          return { ok: false, error: '人声分离失败：' + (errMsg || String(r.err || '').slice(-200) || '未知原因') };
+          const why = errMsg || String(r.out || '').slice(-200) || String(r.err || '').slice(-160) || '分离器没有输出';
+          slog('分离失败，降级为不分离：' + why);
+          say('separating', { message: '人声分离失败，降级为不分离（直接用原曲）' });
+          // 降级：不分离，直接用原曲做人声转换（不产生 inst.wav）
+          vocals = songWav;
+          inst = '';
+        } else {
+          fs.copyFileSync(done.vocal, vocals);
+          fs.copyFileSync(done.inst, inst);
+          rmrf(tmp);
+          slog('分离完成 ' + Math.round((Date.now() - sepStart) / 1000) + 's');
         }
-        fs.copyFileSync(done.vocal, vocals);
-        fs.copyFileSync(done.inst, inst);
-        rmrf(tmp);
-        slog('分离完成 ' + Math.round((Date.now() - sepStart) / 1000) + 's');
       } else {
         say('separating', { message: '已有人声 / 伴奏，跳过分离' });
       }
 
       // 2) RVC 转换
       const modelBase = path.basename(model).replace(/\.pth$/i, '');
-      const key = (modelBase + '_p' + pitch).replace(/[^a-zA-Z0-9_-]/g, '_');
+      const engine = isOnnx ? 'onnx' : 'pth';
+      const key = (modelBase + '_p' + pitch + (isOnnx ? '_onnx' : '') + (indexK !== 8 ? '_k' + indexK : '')).replace(/[^a-zA-Z0-9_-]/g, '_');
       const aiFile = path.join(dir, 'ai_vocal_' + key + '.wav');
       let modelMtime = 0;
       try { modelMtime = fs.statSync(model).mtimeMs; } catch (_) {}
       const prev = (meta.ai && meta.ai[key]) || null;
       const hit = !!(prev && exists(aiFile) && prev.modelMtime === modelMtime && prev.pitch === pitch
-        && prev.protect === protect && prev.indexRate === indexRate && String(prev.index || '') === index);
+        && prev.protect === protect && prev.indexRate === indexRate && String(prev.index || '') === index
+        && Number(prev.indexK || 8) === indexK && String(prev.engine || 'pth') === engine);
       let reused = false;
       if (hit) {
         reused = true;
@@ -440,36 +465,70 @@ module.exports = function setupSing(ctx) {
         say('converting', { message: 'RVC 转换音色…' });
         slog('开始转换 ' + modelBase + ' pitch=' + pitch);
         await ctx.pauseTts && await ctx.pauseTts();
-        const idxArg = [];
-        if (index && exists(index)) {
-          const ap = asciiIndexPath ? asciiIndexPath(index) : index;
-          if (ap) idxArg.push('--index', ap, '--index-rate', String(indexRate || 0.75));
-        } else {
-          idxArg.push('--index-rate', '0');
-        }
-        const rvcPyPath = rvcLocal
-          ? [root, py.useBase ? py.site : '', path.join(root, '.pylibs')].filter(Boolean).join(';')
-          : root;
-        const env2 = Object.assign({}, process.env, {
-          PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
-          PATH: path.join(payload, 'runtime') + ';' + process.env.PATH,
-          RVC_CUDA_GRAPH: '0',
-          PYTHONPATH: rvcPyPath
-        });
         const convStart = Date.now();
-        const r2 = await runProc(rvcPy, ['-u', '-m', 'infer.cli', '--model', model,
-          '--input', vocals, '--output', aiFile, '--f0-method', 'rmvpe',
-          '--protect', String(isNaN(protect) ? 0.4 : protect),
-          '--pitch', String(pitch), '--format', 'wav', '--overwrite'].concat(idxArg),
-          { cwd: root, env: env2 });
-        slog('转换结束 code=' + r2.code + ' ' + Math.round((Date.now() - convStart) / 1000) + 's');
-        if (r2.code !== 0 || !exists(aiFile)) {
-          return { ok: false, error: 'RVC 转换失败：' + String(r2.err || r2.out || '').slice(-300) };
+        if (isOnnx) {
+          // ---- 基础包 ONNX 推理（不依赖 torch）----
+          let idxPath = index && exists(index) ? index : '';
+          if (!idxPath) { const sib = path.join(path.dirname(model), 'index.index'); if (exists(sib)) idxPath = sib; }
+          let cv = '';
+          for (const c of [path.join(payload, 'onnx', 'contentvec-768.onnx'), path.join(payload, 'onnx', 'contentvec-256.onnx'), path.join(payload, 'models', 'onnx', 'contentvec-768.onnx')]) { if (exists(c)) { cv = c; break; } }
+          if (!cv) return { ok: false, error: '缺少 ContentVec ONNX（基础包需要 payload/onnx/contentvec-768.onnx）' };
+          let onnxModel2 = model;
+          try { const cfg = ctx.readConfig ? (ctx.readConfig() || {}) : {}; if (cfg.slimOnnx) { const si = model.replace(/\.onnx$/i, '.int8.onnx'); if (exists(si)) onnxModel2 = si; const ic = path.join(payload, 'onnx', 'contentvec-768.int8.onnx'); if (exists(ic)) cv = ic; } } catch (_) {}
+          const envO = Object.assign({}, process.env, {
+            PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+            PATH: path.join(payload, 'runtime') + ';' + process.env.PATH,
+            PYTHONPATH: py.useBase ? py.site : ''
+          });
+          const argsO = ['-u', pyScript('rvc_onnx.py'), '--model-onnx', onnxModel2, '--contentvec-onnx', cv,
+            '--input', vocals, '--output', aiFile, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'dio',
+            '--pitch', String(pitch), '--protect', String(isNaN(protect) ? 0.4 : protect),
+            '--index-rate', String(isNaN(indexRate) ? 0 : indexRate), '--index-k', String(indexK)];
+          if (idxPath) { const ap = asciiIndexPath ? asciiIndexPath(idxPath) : idxPath; if (ap) argsO.push('--index', ap); }
+          const r2 = await runProc(py.exe, argsO, { env: envO });
+          slog('ONNX 转换结束 code=' + r2.code + ' ' + Math.round((Date.now() - convStart) / 1000) + 's');
+          let jo = null;
+          for (const ln of String(r2.out || '').split(/\r?\n/)) { const t = ln.trim(); if (!t.startsWith('{')) continue; try { const o = JSON.parse(t); if (o && typeof o.ok !== 'undefined') jo = o; } catch (_) {} }
+          if (!jo || !jo.ok || !exists(aiFile)) {
+            return { ok: false, error: 'ONNX 推理失败：' + ((jo && (jo.error || (jo.warnings || []).join('；'))) || String(r2.err || r2.out || '').slice(-260)) };
+          }
+          if (jo.warnings && jo.warnings.length) slog('ONNX 警告：' + jo.warnings.join('；'));
+        } else {
+          ensureRvcIndexK(root);
+          const idxArg = [];
+          let idxPath = index && exists(index) ? index : '';
+          if (!idxPath) { const sib = path.join(path.dirname(model), 'index.index'); if (exists(sib)) idxPath = sib; }
+          if (idxPath) {
+            const ap = asciiIndexPath ? asciiIndexPath(idxPath) : idxPath;
+            if (ap) idxArg.push('--index', ap, '--index-rate', String(indexRate || 0.75));
+          } else {
+            idxArg.push('--index-rate', '0');
+          }
+          const rvcPyPath = rvcLocal
+            ? [root, py.useBase ? py.site : '', path.join(root, '.pylibs')].filter(Boolean).join(';')
+            : root;
+          const env2 = Object.assign({}, process.env, {
+            PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
+            PATH: path.join(payload, 'runtime') + ';' + process.env.PATH,
+            RVC_CUDA_GRAPH: '0',
+            RVC_INDEX_K: String(indexK),
+            PYTHONPATH: rvcPyPath
+          });
+          const r2 = await runProc(rvcPy, ['-u', '-m', 'infer.cli', '--model', model,
+            '--input', vocals, '--output', aiFile, '--f0-method', 'rmvpe',
+            '--protect', String(isNaN(protect) ? 0.4 : protect),
+            '--pitch', String(pitch), '--format', 'wav', '--overwrite'].concat(idxArg),
+            { cwd: root, env: env2 });
+          slog('转换结束 code=' + r2.code + ' ' + Math.round((Date.now() - convStart) / 1000) + 's');
+          if (r2.code !== 0 || !exists(aiFile)) {
+            return { ok: false, error: 'RVC 转换失败：' + String(r2.err || r2.out || '').slice(-300) };
+          }
         }
         meta.ai = meta.ai || {};
         meta.ai[key] = {
           model, modelBase, modelMtime, index, indexRate: isNaN(indexRate) ? 0.75 : indexRate,
           protect: isNaN(protect) ? 0.4 : protect, pitch, file: path.basename(aiFile),
+          engine: isOnnx ? 'onnx' : 'pth', indexK,
           at: new Date().toISOString()
         };
         writeMeta(dir, meta);

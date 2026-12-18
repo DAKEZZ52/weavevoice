@@ -139,12 +139,13 @@ def main():
     ap.add_argument('--start-ms', type=float, default=0.0)
     ap.add_argument('--tempo', type=float, default=1.0)
     ap.add_argument('--difficulty', default='standard')
+    ap.add_argument('--f0-method', choices=['harvest', 'dio'], default='harvest')
     args = ap.parse_args()
 
     t0 = time.time()
     try:
-        import librosa
         import numpy as np
+        from audio_util import load_audio, f0_pyworld
     except Exception as e:  # noqa: BLE001
         emit({'ok': False, 'error': '缺少依赖：' + repr(e)[:160]})
         return
@@ -170,7 +171,7 @@ def main():
 
     sr = 16000
     try:
-        y, _ = librosa.load(args.rec, sr=sr, mono=True)
+        y = load_audio(args.rec, sr, mono=True)
     except Exception as e:  # noqa: BLE001
         emit({'ok': False, 'error': '读取录音失败：' + repr(e)[:200]})
         return
@@ -180,11 +181,11 @@ def main():
 
     hop_len = max(1, int(round(sr * hop)))
     try:
-        rf0, _, _ = librosa.pyin(y, fmin=fmin, fmax=fmax, sr=sr, frame_length=2048, hop_length=hop_len)
+        rf0 = f0_pyworld(y, sr, fmin, fmax, method=args.f0_method, frame_period_ms=1000.0 * hop_len / sr)
     except Exception as e:  # noqa: BLE001
-        emit({'ok': False, 'error': 'pyin 失败：' + repr(e)[:200]})
+        emit({'ok': False, 'error': 'pyworld 失败：' + repr(e)[:200]})
         return
-    rf0 = np.nan_to_num(rf0, nan=0.0).astype(np.float32)
+    rf0 = np.asarray(rf0, dtype=np.float32)
 
     # 对齐：offsetMs>0 表示麦克风延迟（录音延后）；startMs 是录音开始时的歌曲时间；
     # tempo<1 表示慢速跟唱（录音按 1/tempo 实时延长），把录音时间换算回歌曲时间
