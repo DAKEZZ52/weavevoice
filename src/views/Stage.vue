@@ -36,6 +36,35 @@ const loopA = ref(null);
 const loopB = ref(null);
 const loopOn = ref(false);
 const fullscreen = ref(false);
+const stageLocked = ref(true);
+const stagePwd = ref('');
+const stagePwdErr = ref('');
+const stagePwdInput = ref(null);
+function unlockStage() {
+  if (stagePwd.value === 'koseon') {
+    stageLocked.value = false;
+    stagePwd.value = '';
+    stagePwdErr.value = '';
+    nextTick(() => { try { if (stagePwdInput.value) stagePwdInput.value.blur(); } catch (_) {} });
+  } else {
+    stagePwdErr.value = '密码错误';
+  }
+}
+function lockStage() {
+  try { stopAudio(); } catch (_) {}
+  try { stopMic(); } catch (_) {}
+  try { playing.value = false; } catch (_) {}
+  try {
+    if (fullscreen.value) {
+      fullscreen.value = false;
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    }
+  } catch (_) {}
+  stageLocked.value = true;
+  stagePwd.value = '';
+  stagePwdErr.value = '';
+  nextTick(() => { try { if (stagePwdInput.value) stagePwdInput.value.focus(); } catch (_) {} });
+}
 
 const pasteOpen = ref(false);
 const pasteText = ref('');
@@ -1253,7 +1282,17 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="stage-wrap">
+  <div v-if="stageLocked" class="stage-lock-page">
+    <div class="stage-lock-card">
+      <div class="stage-lock-icon">🔒</div>
+      <div class="stage-lock-title">舞台已锁定</div>
+      <div class="stage-lock-sub">输入密码后进入舞台 / 跟唱</div>
+      <input ref="stagePwdInput" class="stage-lock-inp" type="password" v-model="stagePwd" @keyup.enter="unlockStage" placeholder="请输入密码" autocomplete="off" />
+      <div class="stage-lock-err" v-if="stagePwdErr">{{ stagePwdErr }}</div>
+      <button class="btn primary stage-lock-btn" @click="unlockStage">解锁</button>
+    </div>
+  </div>
+  <div v-else class="stage-wrap">
     <header class="stage-top">
       <div class="stage-song">
         <div class="stage-title">{{ song ? song.name : '舞台' }}</div>
@@ -1277,6 +1316,7 @@ onUnmounted(() => {
         <button class="btn" :disabled="importing || preparing" @click="importSong">{{ importing ? '导入中…' : '导入歌曲…' }}</button>
         <button class="btn" :disabled="!song || preparing" @click="prepareSong">{{ preparing ? '准备中…' : '准备 AI 人声' }}</button>
         <button class="btn" @click="toggleFullscreen">{{ fullscreen ? '退出全屏' : '全屏' }}</button>
+        <button class="btn" @click="lockStage" title="锁定舞台">锁定</button>
       </div>
     </header>
 
@@ -1736,4 +1776,13 @@ onUnmounted(() => {
 .search-list { max-height: 220px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px; }
 .search-item { display: flex; justify-content: space-between; gap: 8px; padding: 6px 8px; border-radius: 6px; border: 0; background: transparent; color: var(--text-2); cursor: pointer; font-size: 12px; text-align: left; height: auto; }
 .search-item:hover { background: var(--panel-2); }
+.stage-lock-page { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--text); }
+.stage-lock-card { width: 320px; max-width: 90vw; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 24px 22px; display: flex; flex-direction: column; align-items: center; gap: 10px; box-shadow: 0 12px 40px rgba(0,0,0,.35); }
+.stage-lock-icon { font-size: 30px; line-height: 1; }
+.stage-lock-title { font-size: 16px; font-weight: 600; }
+.stage-lock-sub { font-size: 12px; color: var(--text-2, var(--muted)); }
+.stage-lock-inp { width: 100%; box-sizing: border-box; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel, var(--bg)); color: var(--text); font-size: 14px; outline: none; text-align: center; letter-spacing: 2px; }
+.stage-lock-inp:focus { border-color: var(--accent, #6c8cff); }
+.stage-lock-err { font-size: 12px; color: var(--danger, #f06a6a); height: 16px; }
+.stage-lock-btn { width: 100%; }
 </style>
