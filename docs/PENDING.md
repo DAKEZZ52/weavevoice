@@ -17,3 +17,4 @@
 | 1.0.7 | 修复程序自装 RVC（.weavevoice-rvc.json 标记）训练时音高提取报 `No module named 'parselmouth'`：训练流水线 PYTHONPATH 补上 `<rvc>\.pylibs`（与推理流程一致），并加 parselmouth 兜底占位（rmvpe 不依赖它，仅 pm 方法会用到）；补 1.0.6 后续：训练体检/变调智能推荐、混音总线与人声预设、作品库（项目资产/版本/任务队列） |
 | 1.0.8 | 训练素材体检支持递归子目录与多格式（mp3/flac/m4a/ogg/opus/wma/aac 等；soundfile 读不了的用 payload ffmpeg/ffprobe 兜底解码与探测时长）；素材列表同样递归；体检失败给出文件数/类型/示例与转码建议；包含：歌词编辑器、搜词排序换源重试与KRC优先、下载断点续传与大小/哈希校验与解压校验、子系统诊断日志与诊断包、缓存同步时间提示、引擎健壮性（挂起/跟随门限/看门狗/状态快照）、作品库封面与搜索收藏、环境检查、空态规范 |
 | 1.0.9 | 精简唱歌版：基础 payload 集成进 NSIS 安装包（payload\ 随装就绪，不再依赖环境变量）；基础脚本去 torch/librosa（MDX ONNX 人声分离、CPU onnxruntime 1.32、pyworld F0、精简 ffmpeg、faiss）；ONNX 翻唱/跟唱全链路与确定性 rnd/seed；共用模型（MDX/ContentVec/可选 int8）按需下载（SHA-256+Range 续传+本地安装）；训练包独立按需下载（0.1.0，3 卷 <1.8GiB，逐卷校验解压安装）；训练包导出 ONNX / 建索引 / 自动登记音色；目标 F0 哈希缓存；作品库/歌词/音频设置/舞台回归 |
+| 1.1.1 | 舞台密码锁（koseon，默认锁定、可手动锁定）；内置 qianyu_onnx 与 qingge_onnx 音色并逐音色播种；ONNX 默认 harvest F0；翻唱混音去除 adeclick/动态 loudnorm；修复热更版本比较防降级 |
