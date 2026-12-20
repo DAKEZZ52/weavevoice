@@ -481,7 +481,7 @@ module.exports = function setupSing(ctx) {
             PYTHONPATH: py.useBase ? py.site : ''
           });
           const argsO = ['-u', pyScript('rvc_onnx.py'), '--model-onnx', onnxModel2, '--contentvec-onnx', cv,
-            '--input', vocals, '--output', aiFile, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'dio',
+            '--input', vocals, '--output', aiFile, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'harvest',
             '--pitch', String(pitch), '--protect', String(isNaN(protect) ? 0.4 : protect),
             '--index-rate', String(isNaN(indexRate) ? 0 : indexRate), '--index-k', String(indexK)];
           if (idxPath) { const ap = asciiIndexPath ? asciiIndexPath(idxPath) : idxPath; if (ap) argsO.push('--index', ap); }

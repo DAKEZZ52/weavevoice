@@ -37,7 +37,7 @@ def main():
     ap.add_argument('--protect', type=float, default=0.33)
     ap.add_argument('--pitch', type=int, default=0)
     ap.add_argument('--sid', type=int, default=0)
-    ap.add_argument('--f0-method', choices=['harvest', 'dio', 'pyin', 'yin'], default='dio')
+    ap.add_argument('--f0-method', choices=['harvest', 'dio', 'pyin', 'yin'], default='harvest')
     ap.add_argument('--version', choices=['v1', 'v2'], default='')
     ap.add_argument('--sample-rate', type=int, default=0)
     ap.add_argument('--meta', default='')

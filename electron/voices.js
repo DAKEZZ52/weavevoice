@@ -17,7 +17,43 @@ module.exports = function setupVoices(ctx) {
   const sevenZip = () => (app.isPackaged ? path.join(process.resourcesPath, '7za.exe') : path.join(__dirname, '..', 'node_modules', '7zip-bin', 'win', 'x64', '7za.exe'));
   const exists = (p) => { try { return fs.existsSync(p); } catch (_) { return false; } };
 
+  // 全新安装首次启动：把 payload\starter_voices 里的示例 ONNX 音色播种到用户音色目录（仅一次）
+  function ensureSeeded() {
+    try {
+      const userRoot = app.getPath('userData');
+      const marker = path.join(userRoot, '.starter_voices_seeded');
+      if (exists(marker)) return;
+      const root = voicesRoot();
+      let has = false;
+      if (exists(root)) {
+        for (const n of fs.readdirSync(root)) {
+          if (exists(path.join(root, n, 'model.onnx')) || exists(path.join(root, n, 'model.pth'))) { has = true; break; }
+        }
+      }
+      const seedRoot = path.join(payloadRoot(), 'starter_voices');
+      if (!has && exists(seedRoot)) {
+        for (const n of fs.readdirSync(seedRoot)) {
+          const s = path.join(seedRoot, n);
+          let st = null;
+          try { st = fs.statSync(s); } catch (_) { continue; }
+          if (!st.isDirectory()) continue;
+          const d = path.join(root, n);
+          fs.mkdirSync(d, { recursive: true });
+          for (const f of fs.readdirSync(s)) {
+            const sf = path.join(s, f);
+            let fst = null;
+            try { fst = fs.statSync(sf); } catch (_) { continue; }
+            if (fst.isFile() && !exists(path.join(d, f))) fs.copyFileSync(sf, path.join(d, f));
+          }
+        }
+      }
+      fs.mkdirSync(userRoot, { recursive: true });
+      fs.writeFileSync(marker, nowIso(), 'utf8');
+    } catch (_) {}
+  }
+
   function list() {
+    ensureSeeded();
     const out = [];
     const root = voicesRoot();
     if (!exists(root)) return out;

@@ -2554,7 +2554,14 @@ async function patchCheck() {
     const cfg = readConfig();
     const cur = app.getVersion();
     const curBuild = Number((cfg && cfg.patchBuild) || 0);
-    const newer = String(info.version) !== cur || Number(info.build || 0) > curBuild;
+    const hp = String(info.version || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+    const cp = String(cur || '').replace(/^v/i, '').split('.').map((x) => parseInt(x, 10) || 0);
+    let vcmp = 0;
+    for (let i = 0; i < 3; i += 1) {
+      const a = hp[i] || 0; const b = cp[i] || 0;
+      if (a !== b) { vcmp = a > b ? 1 : -1; break; }
+    }
+    const newer = vcmp > 0 || (vcmp === 0 && Number(info.build || 0) > curBuild);
     return { ok: true, current: cur, build: curBuild, remote: info, newer };
   } catch (err) {
     return { ok: false, error: '检查失败：' + err.message };
@@ -3281,7 +3288,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
         PATH: path.join(payload, 'runtime') + ';' + process.env.PATH, PYTHONPATH: py.useBase ? py.site : ''
       });
       convArgs = ['-u', pyScript('rvc_onnx.py'), '--model-onnx', onnxModel2, '--contentvec-onnx', cv,
-        '--input', vocal, '--output', conv, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'dio',
+        '--input', vocal, '--output', conv, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'harvest',
         '--pitch', String(Number(opts.pitch) || 0), '--protect', String(Number(opts.protect) || 0.33),
         '--index-rate', String(Number(opts.indexRate) || 0), '--index-k', String(indexK)];
       if (idxPath && fs.existsSync(idxPath)) { const ap = asciiIndexPath(idxPath); if (ap) convArgs.push('--index', ap); }
@@ -3360,7 +3367,7 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
         }
       }
       if (!fused) log("翻唱：混音平衡 vocal=" + vocalGain + " inst=" + instGain);
-      const filt = `[0:a]adeclick=w=55:o=90,volume=${vocalGain},aresample=48000[v];[1:a]volume=${instGain},aresample=48000[i];[v][i]amix=inputs=2:normalize=0:duration=shortest:dropout_transition=2,loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.97`;
+      const filt = `[0:a]volume=${vocalGain},aresample=48000[v];[1:a]volume=${instGain},aresample=48000[i];[v][i]amix=inputs=2:normalize=0:duration=shortest:dropout_transition=2,alimiter=limit=0.97`;
 log('翻唱：混音平衡 vocal=' + vocalGain + ' inst=' + instGain);
       coverLog('阶段：混音 人声x' + vocalGain + ' 伴奏x' + instGain + (fused ? '（自动融合）' : ''));
       const m = await runProc(ff, ['-y', '-v', 'error', '-i', conv, '-i', inst, '-filter_complex', filt, '-ar', '44100', '-ac', '2', outFile], {});
