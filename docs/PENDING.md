@@ -20,3 +20,4 @@
 | 1.1.1 | 舞台密码锁（koseon，默认锁定、可手动锁定）；内置 qianyu_onnx 与 qingge_onnx 音色并逐音色播种；ONNX 默认 harvest F0；翻唱混音去除 adeclick/动态 loudnorm；修复热更版本比较防降级 |
 | 1.1.2 | 修复底部输出文件夹图标打开错误目录（改为统一打开 Switch Output，含翻唱/K歌/舞台成品）；修复翻唱页 RVC 环境「目录/导入/刷新」无反应：目录打开音色目录、导入走音色目录(voicesImport)、刷新给出模型数量提示；设置页 RVC 模型导入/目录同步修复 |
 | 1.1.3 | 全部最终成品统一输出到 D:\\织声成品（翻唱/K歌/舞台导出/作品库导出）；可用 config.outputDir 覆盖，D 盘不可用时回退旧 Switch Output |
+| 1.1.4 | 发行包不再内置个人音色（qianyu_onnx/qingge_onnx 从安装包与发放目录移除）；无音色时界面给出导入 ONNX 音色提示而不显示 RVC 未安装 |

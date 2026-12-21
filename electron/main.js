@@ -3122,7 +3122,13 @@ ipcMain.handle('rvc:info', () => {
   const root = rvcRoot();
   const voices = (() => { try { return voicesMod ? voicesMod.list() : []; } catch (_) { return []; } })();
   const trainingReady = !!(packMod && packMod.isInstalled());
-  if (!root && !voices.length) return { ok: false, error: '没有找到 RVC 安装（需要包含 .venv 的目录）' };
+  if (!root && !voices.length) {
+    return {
+      ok: true, root: '', models: [], indices: [], voices: [],
+      baseOnly: !trainingReady, pthSkipped: 0,
+      hint: '还没有音色：请导入自己的 ONNX 音色（model.onnx + 可选 index.index），可在翻唱页点「导入」或到「设置 → 音色目录 → 导入已有模型…」'
+    };
+  }
   const models = [];
   let pthSkipped = 0;
   const wdir = root ? path.join(root, 'assets', 'weights') : '';
@@ -3165,9 +3171,10 @@ ipcMain.handle('rvc:info', () => {
     } catch (_) {}
   }
   models.sort((a, b) => b.mtime - a.mtime); // 最新的模型排最前
-  const hint = (!trainingReady && pthSkipped > 0)
+  let hint = (!trainingReady && pthSkipped > 0)
     ? ('基础包只支持 model.onnx：检测到 ' + pthSkipped + ' 个 .pth 模型，请安装训练包后用「导出 ONNX」转换（设置 → 音色目录 → 导出 ONNX）')
     : '';
+  if (!hint && !models.length) hint = '还没有音色：请导入自己的 ONNX 音色（model.onnx + 可选 index.index），可在翻唱页点「导入」或到「设置 → 音色目录 → 导入已有模型…」';
   return { ok: true, root, models, indices: idx, voices: trainingReady ? voices : voices.filter((v) => v.engine === 'onnx'), baseOnly: !trainingReady, pthSkipped, hint };
 });
 

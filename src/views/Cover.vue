@@ -676,6 +676,7 @@ async function openRvc() {
           <button class="btn mini" @click="refresh">刷新</button>
         </div>
         <div class="muted small" v-if="rvcMsg" style="margin-top:4px;word-break:break-all">{{ rvcMsg }}</div>
+        <div class="muted small" v-if="info.hint" style="margin-top:4px;word-break:break-all">{{ info.hint }}</div>
       </div>
     </aside>
 
