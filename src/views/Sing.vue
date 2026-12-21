@@ -401,7 +401,7 @@ onUnmounted(() => {
       </div>
 
       <div class="lib-sec">
-        <div class="lib-label">RVC 环境</div>
+        <div class="lib-label">音色环境</div>
         <div class="muted small">{{ info.ok ? ('已就绪 · ' + (info.models || []).length + ' 个模型') : '未安装' }}</div>
       </div>
     </aside>

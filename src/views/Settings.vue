@@ -14,6 +14,9 @@ defineProps({ voicesCount: { type: Number, default: 0 } });
 const rvc = ref({ ok: false, root: '', models: [], indices: [] });
 const outputs = ref([]);
 const outDir = ref('');
+const onnxF0 = ref('harvest');
+const customOutDir = ref('');
+const outMsg = ref('');
 const version = ref('');
 const theme = ref('light');
 const busy = ref('');
@@ -432,6 +435,23 @@ function play(f) {
   if (audioEl.value) { audioEl.value.src = 'file:///' + f.path.replace(/\\/g, '/'); audioEl.value.play().catch(() => {}); }
 }
 
+async function saveOnnxF0() {
+  try {
+    const r = await window.api.configSet({ onnxF0: onnxF0.value === 'dio' ? 'dio' : 'harvest' });
+    outMsg.value = (r && r.ok !== false) ? 'F0 设置已保存（已有 AI 人声缓存会重新转换）' : '保存失败';
+  } catch (e) { error.value = String(e && e.message || e); }
+}
+async function saveOutputDir() {
+  try {
+    const dir = String(customOutDir.value || '').trim();
+    const r = await window.api.configSet({ outputDir: dir });
+    if (r && r.ok !== false) {
+      outMsg.value = dir ? ('输出目录已保存：' + dir) : '输出目录已恢复默认（D:\\织声成品）';
+      await refreshOutputs();
+      setTimeout(() => { outMsg.value = ''; }, 4000);
+    }
+  } catch (e) { error.value = String(e && e.message || e); }
+}
 function openOutputDir() { window.api.openCoverOutput(); }
 function openRvcDir() {
   if (rvc.value.root) window.api.openDir({ path: rvc.value.root });
@@ -462,6 +482,8 @@ onMounted(async () => {
     const cfg = await window.api.configGet();
     if (cfg && cfg.patchUrl) patchUrl.value = cfg.patchUrl;
     if (cfg && ['loose', 'standard', 'strict'].includes(cfg.singDifficulty)) ratingLevel.value = cfg.singDifficulty;
+    if (cfg && cfg.onnxF0 === 'dio') onnxF0.value = 'dio';
+    if (cfg && cfg.outputDir) customOutDir.value = cfg.outputDir;
   } catch (_) {}
   await refresh();
   await loadPack();
@@ -730,7 +752,7 @@ onUnmounted(() => {
         <div class="muted small" v-if="sharedMsg" style="margin-top:4px;word-break:break-all">{{ sharedMsg }}</div>
       </section>
 
-            <section class="card">
+            <section class="card" v-if="!rvc.baseOnly">
         <div class="head">
           <span>RVC 模型</span>
           <div class="head-actions">
@@ -768,10 +790,24 @@ onUnmounted(() => {
           <span>成品记录</span>
           <div class="head-actions">
             <span class="muted">{{ outputs.length }} 个 · {{ totalOutMB.toFixed(1) }} MB</span>
-            <button class="btn mini" @click="openOutputDir">打开 Switch Output</button>
+            <button class="btn mini" @click="openOutputDir">打开成品目录</button>
             <button class="btn mini" :disabled="busy === 'out'" @click="refreshOutputs">刷新</button>
           </div>
         </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line-soft);padding-bottom:6px">
+          <span class="muted small">成品输出目录</span>
+          <input class="inp" style="flex:1;min-width:200px" v-model="customOutDir" placeholder="默认 D:\织声成品（留空恢复默认）" />
+          <button class="btn mini" @click="saveOutputDir">保存目录</button>
+        </div>
+        <div class="row" style="gap:8px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--line-soft);padding-bottom:6px">
+          <span class="muted small">ONNX 翻唱 F0</span>
+          <select class="sel" v-model="onnxF0" @change="saveOnnxF0">
+            <option value="harvest">质量优先（harvest，较慢）</option>
+            <option value="dio">速度优先（dio，较快）</option>
+          </select>
+        </div>
+        <div class="foot muted" v-if="outDir">当前成品目录：<span class="mono">{{ outDir }}</span></div>
+        <div class="muted small" v-if="outMsg">{{ outMsg }}</div>
         <div class="list" v-if="outputs.length">
           <div v-for="f in outputs" :key="f.path" class="row" :class="{ playing: playing === f.path }">
             <span class="badge">{{ voiceOf(f.name) }}</span>

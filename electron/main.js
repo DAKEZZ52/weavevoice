@@ -3314,13 +3314,15 @@ ipcMain.handle('rvc:convert', async (_e, opts) => {
       const cv = contentvecOnnxPath(null);
       if (!cv) throw new Error('缺少 ContentVec ONNX（基础包需要 payload/onnx/contentvec-768.onnx）');
       let onnxModel2 = String(opts.model);
-      try { const cfg = readConfig() || {}; if (cfg.slimOnnx) { const si = onnxModel2.replace(/\.onnx$/i, '.int8.onnx'); if (fs.existsSync(si)) onnxModel2 = si; } } catch (_) {}
+      let cfgF0 = {};
+      try { cfgF0 = readConfig() || {}; if (cfgF0.slimOnnx) { const si = onnxModel2.replace(/\.onnx$/i, '.int8.onnx'); if (fs.existsSync(si)) onnxModel2 = si; } } catch (_) {}
+      const f0MethodO = String(cfgF0.onnxF0 || process.env.WEAVEVOICE_ONNX_F0 || 'harvest') === 'dio' ? 'dio' : 'harvest';
       const envO = Object.assign({}, process.env, {
         PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1', PYTHONUNBUFFERED: '1',
         PATH: path.join(payload, 'runtime') + ';' + process.env.PATH, PYTHONPATH: py.useBase ? py.site : ''
       });
       convArgs = ['-u', pyScript('rvc_onnx.py'), '--model-onnx', onnxModel2, '--contentvec-onnx', cv,
-        '--input', vocal, '--output', conv, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'harvest',
+        '--input', vocal, '--output', conv, '--f0-method', f0MethodO,
         '--pitch', String(Number(opts.pitch) || 0), '--protect', String(Number(opts.protect) || 0.33),
         '--index-rate', String(Number(opts.indexRate) || 0), '--index-k', String(indexK)];
       if (idxPath && fs.existsSync(idxPath)) { const ap = asciiIndexPath(idxPath); if (ap) convArgs.push('--index', ap); }

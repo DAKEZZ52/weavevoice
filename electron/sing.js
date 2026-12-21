@@ -449,7 +449,10 @@ module.exports = function setupSing(ctx) {
       // 2) RVC 转换
       const modelBase = path.basename(model).replace(/\.pth$/i, '');
       const engine = isOnnx ? 'onnx' : 'pth';
-      const key = (modelBase + '_p' + pitch + (isOnnx ? '_onnx' : '') + (indexK !== 8 ? '_k' + indexK : '')).replace(/[^a-zA-Z0-9_-]/g, '_');
+      let cfgF0 = {};
+      try { cfgF0 = ctx.readConfig ? (ctx.readConfig() || {}) : {}; } catch (_) {}
+      const f0Method = String(cfgF0.onnxF0 || process.env.WEAVEVOICE_ONNX_F0 || 'harvest') === 'dio' ? 'dio' : 'harvest';
+      const key = (modelBase + '_p' + pitch + (isOnnx ? ('_onnx' + (f0Method === 'dio' ? '_f0dio' : '')) : '') + (indexK !== 8 ? '_k' + indexK : '')).replace(/[^a-zA-Z0-9_-]/g, '_');
       const aiFile = path.join(dir, 'ai_vocal_' + key + '.wav');
       let modelMtime = 0;
       try { modelMtime = fs.statSync(model).mtimeMs; } catch (_) {}
@@ -481,7 +484,7 @@ module.exports = function setupSing(ctx) {
             PYTHONPATH: py.useBase ? py.site : ''
           });
           const argsO = ['-u', pyScript('rvc_onnx.py'), '--model-onnx', onnxModel2, '--contentvec-onnx', cv,
-            '--input', vocals, '--output', aiFile, '--f0-method', process.env.WEAVEVOICE_ONNX_F0 || 'harvest',
+            '--input', vocals, '--output', aiFile, '--f0-method', f0Method,
             '--pitch', String(pitch), '--protect', String(isNaN(protect) ? 0.4 : protect),
             '--index-rate', String(isNaN(indexRate) ? 0 : indexRate), '--index-k', String(indexK)];
           if (idxPath) { const ap = asciiIndexPath ? asciiIndexPath(idxPath) : idxPath; if (ap) argsO.push('--index', ap); }

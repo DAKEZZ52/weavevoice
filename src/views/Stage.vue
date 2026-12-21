@@ -40,14 +40,20 @@ const stageLocked = ref(true);
 const stagePwd = ref('');
 const stagePwdErr = ref('');
 const stagePwdInput = ref(null);
-function unlockStage() {
-  if (stagePwd.value === 'koseon') {
-    stageLocked.value = false;
-    stagePwd.value = '';
-    stagePwdErr.value = '';
-    nextTick(() => { try { if (stagePwdInput.value) stagePwdInput.value.blur(); } catch (_) {} });
-  } else {
-    stagePwdErr.value = '密码错误';
+async function unlockStage() {
+  try {
+    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(stagePwd.value || '')));
+    const hex = Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    if (hex === 'bba1e2ba8839779c514d4c1ffc7f513795b85c2207a3cc180063edbcb1cb8cc1') {
+      stageLocked.value = false;
+      stagePwd.value = '';
+      stagePwdErr.value = '';
+      nextTick(() => { try { if (stagePwdInput.value) stagePwdInput.value.blur(); } catch (_) {} });
+    } else {
+      stagePwdErr.value = '密码错误';
+    }
+  } catch (_) {
+    stagePwdErr.value = '解锁失败';
   }
 }
 function lockStage() {
