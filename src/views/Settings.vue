@@ -408,8 +408,8 @@ async function pruneAll() {
 }
 
 async function importModel() {
-  const r = await window.api.rvcImport({});
-  if (r && r.ok) await refreshRvc();
+  const r = await window.api.voicesImport({});
+  if (r && r.ok) { await loadVoices(); await refreshRvc(); }
   else if (r && !r.canceled) error.value = r.error || '导入失败';
 }
 
@@ -433,7 +433,10 @@ function play(f) {
 }
 
 function openOutputDir() { window.api.openCoverOutput(); }
-function openRvcDir() { if (rvc.value.root) window.api.openDir({ path: rvc.value.root }); }
+function openRvcDir() {
+  if (rvc.value.root) window.api.openDir({ path: rvc.value.root });
+  else window.api.voicesOpenDir();
+}
 function openLogs() { window.api.openLogs(); }
 function openFolder() { window.api.openFolder(); }
 function checkUpdate() { window.api.patchCheck(); }

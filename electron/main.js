@@ -1577,6 +1577,15 @@ ipcMain.handle('open-dir', (_e, { path: p }) => {
     return { ok: true };
   } catch (err) { return { ok: false, error: String(err.message || err) }; }
 });
+ipcMain.handle('voices:openDir', async () => {
+  try {
+    const dir = path.join(app.getPath('userData'), 'voices');
+    fs.mkdirSync(dir, { recursive: true });
+    const err = await shell.openPath(dir);
+    if (err) return { ok: false, error: err };
+    return { ok: true, path: dir };
+  } catch (err) { return { ok: false, error: String(err.message || err) }; }
+});
 // 清理残留的翻唱中间目录（异常退出会留下 rvc_* 半成品）
 function cleanupStaleRvcDirs(maxAgeHours = 2) {
   try {
@@ -1757,7 +1766,7 @@ ipcMain.handle('open-cover-output', async () => {
 });
 
 ipcMain.handle('open-output', async () => {
-  const dir = path.join(payloadRoot(), 'output');
+  const dir = coverOutputDir();
   try {
     fs.mkdirSync(dir, { recursive: true });
     const err = await shell.openPath(dir);

@@ -122,6 +122,7 @@ contextBridge.exposeInMainWorld('api', {
   packSetSource: (payload) => ipcRenderer.invoke('pack:setSource', payload),
   // 音色目录 / 检索索引 / ONNX 导出
   voicesList: () => ipcRenderer.invoke('voices:list'),
+  voicesOpenDir: () => ipcRenderer.invoke('voices:openDir'),
   voicesImport: (payload) => ipcRenderer.invoke('voices:import', payload),
   voicesRegister: (payload) => ipcRenderer.invoke('voices:register', payload),
   voicesDelete: (payload) => ipcRenderer.invoke('voices:delete', payload),

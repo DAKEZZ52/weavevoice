@@ -15,6 +15,7 @@ const info = ref({ ok: false, models: [], indices: [], root: '' });
 const installStage = ref('');
 const installPercent = ref(0);
 const installError = ref('');
+const rvcMsg = ref('');
 const installing = ref(false);
 
 const installText = computed(() => {
@@ -251,13 +252,19 @@ onMounted(async () => {
 onUnmounted(() => offs.forEach((f) => f && f()));
 
 async function refresh() {
-  const r = await window.api.rvcInfo();
-  if (r.ok) {
+  try {
+    const r = await window.api.rvcInfo();
     info.value = r;
-    stampCache('models');
-    if (!model.value && r.models.length) model.value = r.models[0].path;
-  } else {
-    info.value = r;
+    if (r.ok) {
+      stampCache('models');
+      if (!model.value && (r.models || []).length) model.value = r.models[0].path;
+      if (!index.value && (r.indices || []).length) index.value = r.indices[0].path;
+      rvcMsg.value = '已刷新：' + (r.models || []).length + ' 个模型' + (r.baseOnly ? '（基础包只显示 ONNX）' : '');
+    } else {
+      rvcMsg.value = r.error || '未找到 RVC 环境';
+    }
+  } catch (e) {
+    rvcMsg.value = String(e && e.message || e);
   }
 }
 
@@ -285,19 +292,18 @@ async function installRvc(pickLocal) {
 }
 
 async function importModel() {
-  installError.value = '';
+  rvcMsg.value = '';
   try {
-    const r = await window.api.rvcImport({});
-    if (r.canceled) return;
+    const r = await window.api.voicesImport({});
+    if (!r || r.canceled) return;
     if (!r.ok) throw new Error(r.error || '导入失败');
     await refresh();
-    const last = (r.imported || []).find((x) => x.endsWith('.pth'));
-    if (last) {
-      const hit = (info.value.models || []).find((m) => (m.name || m.path) === last);
-      if (hit) model.value = hit.path;
-    }
+    const v = r.voice || {};
+    if (v.model) model.value = v.model;
+    if (v.index) index.value = v.index;
+    rvcMsg.value = '已导入音色：' + (v.name || v.id || '');
   } catch (e) {
-    installError.value = String(e.message || e);
+    rvcMsg.value = String(e && e.message || e);
   }
 }
 
@@ -613,7 +619,15 @@ async function play() {
 
 async function stop() { await window.api.rvcCancel(); }
 function openOutput() { window.api.openOutput(); }
-function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.root }); }
+async function openRvc() {
+  try {
+    if (info.value.root && !info.value.baseOnly) { await window.api.openDir({ path: info.value.root }); return; }
+    const r = await window.api.voicesOpenDir();
+    if (r && r.ok === false) rvcMsg.value = '打开目录失败：' + (r.error || '');
+  } catch (e) {
+    rvcMsg.value = String(e && e.message || e);
+  }
+}
 </script>
 
 
@@ -661,6 +675,7 @@ function openRvc() { if (info.value.root) window.api.openDir({ path: info.value.
           <button class="btn mini" @click="importModel">导入</button>
           <button class="btn mini" @click="refresh">刷新</button>
         </div>
+        <div class="muted small" v-if="rvcMsg" style="margin-top:4px;word-break:break-all">{{ rvcMsg }}</div>
       </div>
     </aside>
 
