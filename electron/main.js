@@ -1726,12 +1726,28 @@ ipcMain.handle('cover-history', () => {
   return { ok: true, history: Array.isArray(cfg.coverHistory) ? cfg.coverHistory : [], last: cfg.coverLast || null };
 });
 
-// 翻唱成品统一放程序根目录下的 Switch Output
+// 最终成品统一输出到一个目录：默认 D:\织声成品（可用 config.outputDir / WEAVE_OUTPUT_DIR 覆盖，D 盘不可用时回退到旧 Switch Output）
 function coverOutputDir() {
   const root = app.isPackaged ? path.dirname(app.getPath('exe')) : path.join(__dirname, '..');
-  const dir = path.join(root, 'Switch Output');
-  fs.mkdirSync(dir, { recursive: true });
-  return dir;
+  let custom = '';
+  try { custom = String((readConfig() || {}).outputDir || process.env.WEAVE_OUTPUT_DIR || '').trim(); } catch (_) {}
+  const cands = [];
+  if (custom) cands.push(custom);
+  cands.push('D:\\织声成品');
+  cands.push(path.join(root, 'Switch Output'));
+  for (const dir of cands) {
+    try {
+      if (!dir) continue;
+      fs.mkdirSync(dir, { recursive: true });
+      const probe = path.join(dir, '.wv-write-test');
+      fs.writeFileSync(probe, '1');
+      fs.unlinkSync(probe);
+      return dir;
+    } catch (_) {}
+  }
+  const fallback = path.join(root, 'Switch Output');
+  try { fs.mkdirSync(fallback, { recursive: true }); } catch (_) {}
+  return fallback;
 }
 
 ipcMain.handle('cover-outputs', () => {
